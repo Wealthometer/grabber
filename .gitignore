@@ -1,0 +1,25 @@
+node_modules/
+dist/
+.env
+.env.local
+cookies.txt
+*.cookies.txt
+
+# server
+server/bin/
+server/public/
+
+# desktop
+desktop/bin/
+desktop/app-server/
+desktop/app-web/
+desktop/release/
+
+# mobile (Expo generates these)
+mobile/.expo/
+mobile/android/
+mobile/ios/
+mobile/dist/
+mobile/web-build/
+*.apk
+*.aab

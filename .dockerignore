@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+**/.expo
+server/bin
+server/public
+desktop
+mobile
+.git

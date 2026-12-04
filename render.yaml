@@ -1,0 +1,18 @@
+# Render Blueprint: New > Blueprint > pick this repo.
+services:
+  - type: web
+    name: grabber
+    runtime: docker
+    plan: free
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: ACCESS_KEY
+        generateValue: true # Render makes a random key; copy it from the dashboard
+      - key: MAX_CONCURRENT
+        value: "1" # the free plan only has 512 MB RAM
+      - key: MAX_FILESIZE
+        value: "300M"
+      - key: CORS_ORIGINS
+        sync: false # set to your Vercel URL, e.g. https://grabber.vercel.app (leave empty to allow all)

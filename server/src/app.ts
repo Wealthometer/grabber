@@ -1,0 +1,162 @@
+import express, { type NextFunction, type Request, type Response } from "express";
+import cors from "cors";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Engine, UserError, QUALITIES, type Job } from "./engine.js";
+
+export interface AppOptions {
+  /** If set, every API call (except /api/health) must send this key. */
+  accessKey?: string | null;
+  /** Folder with the built web app to serve (optional). */
+  staticDir?: string | null;
+  /** Comma separated list of allowed origins for CORS. Empty = allow all. */
+  corsOrigins?: string | null;
+}
+
+/** Shape sent to clients (never leaks server paths). */
+function publicJob(job: Job) {
+  return {
+    id: job.id,
+    url: job.url,
+    quality: job.quality,
+    status: job.status,
+    progress: job.progress,
+    stage: job.stage,
+    title: job.title,
+    error: job.error,
+    files: job.files,
+    createdAt: job.createdAt,
+    finishedAt: job.finishedAt,
+  };
+}
+
+export function createApp(engine: Engine, options: AppOptions = {}) {
+  const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+
+  const origins = (options.corsOrigins ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  app.use(
+    "/api",
+    cors({
+      origin: origins.length ? origins : true,
+      exposedHeaders: ["Content-Disposition", "Content-Length"],
+      allowedHeaders: ["Content-Type", "X-Access-Key"],
+    }),
+  );
+  app.use(express.json({ limit: "16kb" }));
+
+  // Health check: used by Render and by the apps' "Test connection" button.
+  app.get("/api/health", async (_req, res) => {
+    let ytdlp = "missing";
+    try {
+      ytdlp = await engine.version();
+    } catch {
+      /* reported as missing */
+    }
+    res.json({ ok: true, ytdlp, needsKey: Boolean(options.accessKey), qualities: QUALITIES });
+  });
+
+  // Access key check
+  app.use("/api", (req, res, next) => {
+    if (!options.accessKey) return next();
+    const given = req.get("x-access-key") ?? (typeof req.query.key === "string" ? req.query.key : "");
+    if (given === options.accessKey) return next();
+    res.status(401).json({ error: "Wrong or missing access key." });
+  });
+
+  app.get("/api/sites", async (_req, res, next) => {
+    try {
+      const sites = await engine.extractors();
+      res.json({ count: sites.length, sites });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  app.post("/api/update", async (_req, res, next) => {
+    try {
+      res.json({ message: await engine.selfUpdate(), version: await engine.version() });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  app.post("/api/info",async (req, res, next) => {
+    try {
+      res.json(await engine.info(req.body?.url));
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  app.post("/api/jobs", (req, res, next) => {
+    try {
+      const job = engine.createJob(req.body?.url, req.body?.quality);
+      res.status(201).json(publicJob(job));
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  app.get("/api/jobs/:id", (req, res) => {
+    const job = engine.getJob(req.params.id);
+    if (!job) return res.status(404).json({ error: "This download expired or doesn't exist." });
+    res.json(publicJob(job));
+  });
+
+  app.get("/api/jobs/:id/files/:index", (req, res) => {
+    const job = engine.getJob(req.params.id);
+    if (!job || job.status !== "ready") return res.status(404).json({ error: "File not ready or expired." });
+    const index = Number(req.params.index);
+    const path = Number.isInteger(index) ? engine.filePath(job, index) : null;
+    const file = job.files.find((f) => f.index === index);
+    if (!path || !file) return res.status(404).json({ error: "File not found." });
+    res.download(path, file.name);
+  });
+
+  app.delete("/api/jobs/:id", (req, res) => {
+    engine.cancelJob(req.params.id);
+    res.status(204).end();
+  });
+
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Not found." });
+  });
+
+  // Optional: serve the web app (PWA) from the same server.
+  if (options.staticDir && existsSync(join(options.staticDir, "index.html"))) {
+    const dir = resolve(options.staticDir);
+    app.use(
+      express.static(dir, {
+        setHeaders(res, path) {
+          if (path.endsWith("sw.js") || path.endsWith("index.html") || path.endsWith(".webmanifest")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      }),
+    );
+    // Single page app fallback (also handles /share from the Android share menu).
+    app.use((req, res, next) => {
+      if (req.method !== "GET" || req.path.startsWith("/api")) return next();
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(join(dir, "index.html"));
+    });
+  } else {
+    app.get("/", (_req, res) => {
+      res.type("text").send("Grabber server is running. API is under /api");
+    });
+  }
+
+  // Errors
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof UserError) return res.status(err.status).json({ error: err.message });
+    if (err && typeof err === "object" && "type" in err && (err as any).type === "entity.parse.failed") {
+      return res.status(400).json({ error: "Bad request body." });
+    }
+    console.error(err);
+    res.status(500).json({ error: "Something went wrong on the server." });
+  });
+
+  return app;
+}

@@ -1,0 +1,58 @@
+{
+  "expo": {
+    "name": "Grabber",
+    "slug": "grabber",
+    "scheme": "grabber",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0f1115",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0f1115"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.grabber.app"
+    },
+    "android": {
+      "package": "com.grabber.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#ff4d6d",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-share-intent",
+        {
+          "androidIntentFilters": ["text/*"]
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "savePhotosPermission": "Grabber saves downloaded videos to your gallery.",
+          "photosPermission": "Grabber saves downloaded videos to your gallery.",
+          "granularPermissions": ["video", "audio"]
+        }
+      ]
+    ]
+  }
+}
