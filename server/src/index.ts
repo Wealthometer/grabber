@@ -14,6 +14,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const env = process.env;
 
 function main() {
+  // Load server/.env if present. Variables already set in the environment win.
+  const envFile = join(root, ".env");
+  if (existsSync(envFile)) process.loadEnvFile(envFile);
+
   const engine = new Engine({
     ytDlpPath: findYtDlp(join(root, "bin")),
     ffmpegPath: findFfmpeg(),
