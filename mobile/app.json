@@ -34,7 +34,9 @@
       [
         "expo-share-intent",
         {
-          "androidIntentFilters": ["text/*"]
+          "androidIntentFilters": [
+            "text/*"
+          ]
         }
       ],
       [
@@ -48,9 +50,13 @@
       [
         "expo-media-library",
         {
-          "savePhotosPermission": "Grabber saves downloaded videos to your gallery.",
-          "photosPermission": "Grabber saves downloaded videos to your gallery.",
-          "granularPermissions": ["video", "audio"]
+          "savePhotosPermission": "Grabber saves downloaded photos and videos to your gallery.",
+          "photosPermission": "Grabber saves downloaded photos and videos to your gallery.",
+          "granularPermissions": [
+            "photo",
+            "video",
+            "audio"
+          ]
         }
       ]
     ]
