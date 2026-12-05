@@ -120,11 +120,11 @@ function App() {
   );
 
   const startDownload = useCallback(
-    async (url: string, quality: Quality) => {
+    async (url: string, quality: Quality, title?: string) => {
       setError(null);
       setSavedMsg(null);
       try {
-        setJob(await api.createJob(url, quality));
+        setJob(await api.createJob(url, quality, title));
       } catch (e) {
         showError(e);
       }
@@ -208,7 +208,7 @@ function App() {
         }
         setSavedMsg(
           toGallery === job.files.length
-            ? `Saved to your gallery ✓ (album "Grabber")`
+            ? `${job.files.length > 1 ? `All ${job.files.length} files` : "Saved"} to your gallery ✓ (album "Grabber")`
             : toGallery > 0
               ? `${toGallery} of ${job.files.length} saved to gallery, the rest were shared.`
               : "Done ✓",
@@ -249,7 +249,7 @@ function App() {
             </Pressable>
           </View>
 
-          <Text style={s.h1}>Download any video.</Text>
+          <Text style={s.h1}>Download anything.</Text>
           <Text style={[s.muted, { marginBottom: 18 }]}>
             Tip: in TikTok, Instagram, YouTube or X, tap Share → Grabber.
           </Text>
@@ -262,7 +262,7 @@ function App() {
               style={s.input}
               value={link}
               onChangeText={setLink}
-              placeholder="Paste a video link"
+              placeholder="Paste a link to a video or post"
               placeholderTextColor={C.muted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -280,7 +280,7 @@ function App() {
           <View style={s.row}>
             <Btn title="Paste" kind="secondary" onPress={paste} style={{ flex: 1 }} />
             <Btn
-              title={loadingInfo ? "Looking…" : "Get video"}
+              title={loadingInfo ? "Looking…" : "Get it"}
               onPress={() => handleLink(link)}
               disabled={loadingInfo || !link.trim()}
               style={{ flex: 2 }}
@@ -320,24 +320,47 @@ function App() {
                   <Text style={s.title} numberOfLines={3}>
                     {info.title}
                   </Text>
-                  <Text style={s.small}>
-                    {[info.site, info.uploader, formatDuration(info.duration), info.count > 1 ? `${info.count} videos` : ""]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </Text>
+                  <Text style={s.small}>{describe(info)}</Text>
                 </View>
               </View>
+              {info.previews.length > 1 && (
+                <View style={s.previews}>
+                  {info.previews.map((src, i) => (
+                    <Image key={src + i} source={{ uri: src }} style={s.preview} />
+                  ))}
+                </View>
+              )}
               <View style={s.qualities}>
-                {qualityOptions(info.heights).map((q) => (
+                {info.kind === "gallery" ? (
                   <Btn
-                    key={q}
-                    title={QUALITY_LABELS[q]}
-                    kind={q === "best" ? "primary" : "secondary"}
+                    title={info.count > 1 ? `Download all ${info.count}` : "Download"}
                     disabled={busy || !!saving}
-                    onPress={() => startDownload(extractUrl(link)!, q)}
-                    style={{ flexGrow: 1, minWidth: 80 }}
+                    onPress={() => startDownload(extractUrl(link)!, "gallery", info.title)}
+                    style={{ flexGrow: 1 }}
                   />
-                ))}
+                ) : (
+                  <>
+                    {qualityOptions(info.heights).map((q) => (
+                      <Btn
+                        key={q}
+                        title={QUALITY_LABELS[q]}
+                        kind={q === "best" ? "primary" : "secondary"}
+                        disabled={busy || !!saving}
+                        onPress={() => startDownload(extractUrl(link)!, q, info.title)}
+                        style={{ flexGrow: 1, minWidth: 80 }}
+                      />
+                    ))}
+                    {info.galleryCount != null && (
+                      <Btn
+                        title={`All photos & videos (${info.galleryCount})`}
+                        kind="secondary"
+                        disabled={busy || !!saving}
+                        onPress={() => startDownload(extractUrl(link)!, "gallery", info.title)}
+                        style={{ flexBasis: "100%" }}
+                      />
+                    )}
+                  </>
+                )}
               </View>
             </View>
           )}
@@ -424,6 +447,20 @@ function App() {
   );
 }
 
+function describe(info: MediaInfo): string {
+  const parts: string[] = [info.site];
+  if (info.uploader) parts.push(info.uploader);
+  if (info.kind === "gallery") {
+    const videos = info.count - info.imageCount;
+    if (info.imageCount) parts.push(`${info.imageCount} photo${info.imageCount > 1 ? "s" : ""}`);
+    if (videos > 0) parts.push(`${videos} video${videos > 1 ? "s" : ""}`);
+  } else {
+    if (info.duration) parts.push(formatDuration(info.duration));
+    if (info.count > 1) parts.push(`${info.count} videos`);
+  }
+  return parts.join(" · ");
+}
+
 function SettingsModal(props: {
   visible: boolean;
   settings: Settings;
@@ -506,7 +543,7 @@ function SettingsModal(props: {
                 onPress={() =>
                   run("Testing… (a sleeping Render server can take a minute)", async () => {
                     const h = await draft().health();
-                    return `Connected ✓ yt-dlp ${h.ytdlp}${h.needsKey ? " · key required" : ""}`;
+                    return `Connected ✓ yt-dlp ${h.ytdlp} · gallery-dl ${h.galleryDl ?? "missing"}${h.needsKey ? " · key required" : ""}`;
                   })
                 }
               />
@@ -615,6 +652,8 @@ const s = StyleSheet.create({
   media: { flexDirection: "row", gap: 12, alignItems: "center" },
   thumb: { width: 112, height: 70, borderRadius: 10, backgroundColor: C.panel2 },
   qualities: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 14 },
+  previews: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 12 },
+  preview: { width: 72, height: 72, borderRadius: 8, backgroundColor: C.panel2 },
   jobHead: { flexDirection: "row", alignItems: "center", gap: 10 },
   bar: { marginTop: 12, height: 8, backgroundColor: C.panel2, borderRadius: 99, overflow: "hidden", justifyContent: "center" },
   barFill: { height: 8, backgroundColor: C.accent, borderRadius: 99 },
