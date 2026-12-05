@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
 
-export type Quality = "best" | "1080" | "720" | "480" | "360" | "audio";
-export const QUALITIES: Quality[] = ["best", "1080", "720", "480", "360", "audio"];
+/** Video qualities, "audio" (MP3), or "gallery" (every photo + video in the post, via gallery-dl). */
+export type Quality = "best" | "1080" | "720" | "480" | "360" | "audio" | "gallery";
+export const QUALITIES: Quality[] = ["best", "1080", "720", "480", "360", "audio", "gallery"];
+
+const IMAGE_EXT = /^(jpe?g|png|webp|gif|avif|heic|heif|bmp|tiff?)$/i;
 
 export type JobStatus = "queued" | "downloading" | "processing" | "ready" | "error" | "cancelled";
 
@@ -31,6 +34,8 @@ export interface Job {
 }
 
 export interface MediaInfo {
+  /** "video": yt-dlp found a video. "gallery": photos only (or mixed), handled by gallery-dl. */
+  kind: "video" | "gallery";
   title: string;
   thumbnail: string | null;
   duration: number | null;
@@ -41,10 +46,27 @@ export interface MediaInfo {
   count: number;
   /** Video heights that are available, highest first */
   heights: number[];
+  /** Files gallery-dl can get from this post (photos + videos), or null if it wasn't checked/failed */
+  galleryCount: number | null;
+  /** How many of those are images */
+  imageCount: number;
+  /** A few image URLs for a preview grid */
+  previews: string[];
+}
+
+/** How to start gallery-dl: a command plus any leading args (e.g. python -m gallery_dl). */
+export interface Launcher {
+  cmd: string;
+  args: string[];
+  label: string;
 }
 
 export interface EngineOptions {
   ytDlpPath: string;
+  /** Paths to try first for gallery-dl (the engine also checks PATH and Python). */
+  galleryDlCandidates?: string[];
+  /** Max files to take from one link with gallery-dl (protects against whole profiles). */
+  maxGalleryItems?: number;
   ffmpegPath: string | null;
   workDir: string;
   cookiesFile?: string | null;
@@ -96,6 +118,8 @@ export class Engine {
   private running = 0;
   private cleanupTimer: NodeJS.Timeout;
   private extractorCache: string[] | null = null;
+  private gallery: Launcher | null = null;
+  private galleryReady: Promise<void>;
   opts: Required<Omit<EngineOptions, "cookiesFile" | "maxFilesize" | "ffmpegPath">> &
     Pick<EngineOptions, "cookiesFile" | "maxFilesize" | "ffmpegPath">;
 
@@ -105,6 +129,8 @@ export class Engine {
       fileTtlMinutes: 30,
       jobTimeoutMinutes: 30,
       allowPrivateUrls: false,
+      galleryDlCandidates: [],
+      maxGalleryItems: 100,
       ...options,
     };
     // Start with an empty work folder so old leftovers never pile up.
@@ -118,6 +144,7 @@ export class Engine {
     }
     this.cleanupTimer = setInterval(() => this.cleanup(), 60_000);
     this.cleanupTimer.unref();
+    this.galleryReady = this.detectGallery();
   }
 
   // ---------- public API ----------
@@ -144,13 +171,24 @@ export class Engine {
     return r.stdout.trim() || "unknown";
   }
 
-  /** Updates the yt-dlp binary in place (works for the standalone binaries). */
+  /** gallery-dl version, or null when it isn't installed. */
+  async galleryVersion(): Promise<string | null> {
+    await this.galleryReady;
+    if (!this.gallery) return null;
+    const r = await this.runGallery(["--version"], 20_000);
+    return r.stdout.trim() || null;
+  }
+
+  /** Updates yt-dlp and gallery-dl. */
   async selfUpdate(): Promise<string> {
     if (this.running > 0) throw new UserError("Wait for downloads to finish before updating.", 409);
     const r = await this.run(["-U"], 180_000);
     this.extractorCache = null;
     const out = (r.stdout + "\n" + r.stderr).trim().split("\n").filter(Boolean);
-    return out[out.length - 1] ?? "Done";
+    const messages = [`yt-dlp: ${out[out.length - 1] ?? "done"}`];
+    await this.galleryReady;
+    if (this.gallery) messages.push(`gallery-dl: ${await this.updateGallery()}`);
+    return messages.join(" | ");
   }
 
   /** Names of every site yt-dlp can handle (cached). */
@@ -164,18 +202,56 @@ export class Engine {
     return this.extractorCache;
   }
 
+  /**
+   * Looks at a link. yt-dlp checks for video; gallery-dl checks for photos.
+   * gallery-dl runs alongside yt-dlp for photo-heavy sites, and as a fallback for everything else.
+   */
   async info(rawUrl: unknown): Promise<MediaInfo> {
     const url = this.validateUrl(rawUrl);
+    await this.galleryReady;
+    const photoSite = this.gallery && isPhotoSite(url);
+    const [video, gallery] = await Promise.all([
+      this.videoInfo(url),
+      photoSite ? this.galleryInfo(url) : Promise.resolve(null),
+    ]);
+
+    if (video.ok) {
+      const g = gallery?.ok ? gallery.info : null;
+      // Some carousels mix photos and videos: offer "all media" only when it adds something.
+      const usefulGallery = g && (g.imageCount > 0 || g.count > video.info.count);
+      return {
+        ...video.info,
+        galleryCount: usefulGallery ? g.count : null,
+        imageCount: usefulGallery ? g.imageCount : 0,
+        previews: usefulGallery ? g.previews : [],
+      };
+    }
+
+    // No video: try photos (unless we already did).
+    const g = gallery ?? (this.gallery ? await this.galleryInfo(url) : null);
+    if (g?.ok) return g.info;
+
+    // Neither worked: show the most useful error.
+    const videoMissing = /no video|isn't supported|image-only/i.test(video.error);
+    if (g && !g.ok && videoMissing) throw new UserError(g.error, 422);
+    if (!this.gallery && videoMissing) {
+      throw new UserError(`${video.error} Photo downloads need gallery-dl: run "npm run setup" in the server folder.`, 422);
+    }
+    throw new UserError(video.error, 422);
+  }
+
+  private async videoInfo(url: string): Promise<{ ok: true; info: MediaInfo } | { ok: false; error: string }> {
     const r = await this.run([...this.baseArgs(), "-J", "--", url], 90_000);
-    if (r.code !== 0) throw new UserError(friendlyError(r.stderr), 422);
+    if (r.code !== 0) return { ok: false, error: friendlyError(r.stderr) };
     let data: any;
     try {
       data = JSON.parse(r.stdout);
     } catch {
-      throw new UserError("Could not read the video details.", 502);
+      return { ok: false, error: "Could not read the video details." };
     }
     const entries: any[] =
       data._type === "playlist" && Array.isArray(data.entries) ? data.entries.filter(Boolean) : [data];
+    if (!entries.length) return { ok: false, error: "No video was found in this post. It might be an image-only post." };
     const first = entries[0] ?? data;
     const heights = new Set<number>();
     for (const e of entries) {
@@ -185,19 +261,69 @@ export class Engine {
       if (typeof e.height === "number") heights.add(e.height);
     }
     return {
-      title: String(first.title ?? data.title ?? "Untitled"),
-      thumbnail: first.thumbnail ?? data.thumbnail ?? pickThumb(first.thumbnails) ?? null,
-      duration: typeof first.duration === "number" ? first.duration : null,
-      uploader: first.uploader ?? first.channel ?? data.uploader ?? null,
-      site: String(first.extractor_key ?? data.extractor_key ?? "Generic"),
-      webpageUrl: String(data.webpage_url ?? url),
-      count: entries.length,
-      heights: [...heights].sort((a, b) => b - a),
+      ok: true,
+      info: {
+        kind: "video",
+        title: String(first.title ?? data.title ?? "Untitled"),
+        thumbnail: first.thumbnail ?? data.thumbnail ?? pickThumb(first.thumbnails) ?? null,
+        duration: typeof first.duration === "number" ? first.duration : null,
+        uploader: first.uploader ?? first.channel ?? data.uploader ?? null,
+        site: String(first.extractor_key ?? data.extractor_key ?? "Generic"),
+        webpageUrl: String(data.webpage_url ?? url),
+        count: entries.length,
+        heights: [...heights].sort((a, b) => b - a),
+        galleryCount: null,
+        imageCount: 0,
+        previews: [],
+      },
     };
   }
 
-  createJob(rawUrl: unknown, rawQuality: unknown): Job {
+  private async galleryInfo(url: string): Promise<{ ok: true; info: MediaInfo } | { ok: false; error: string }> {
+    const r = await this.runGallery([...this.galleryBaseArgs(), "-j", "--", url], 90_000);
+    let messages: any[] = [];
+    try {
+      messages = JSON.parse(r.stdout || "[]");
+    } catch {
+      /* treated as nothing found */
+    }
+    const files = Array.isArray(messages)
+      ? messages.filter((m) => Array.isArray(m) && m[0] === 3 && typeof m[1] === "string")
+      : [];
+    if (!files.length) return { ok: false, error: galleryError(r.stderr) };
+
+    const meta: any = files[0][2] ?? {};
+    const isImage = (m: any[]) => IMAGE_EXT.test(String(m[2]?.extension ?? "")) || /\.(jpe?g|png|webp|gif)(\?|$)/i.test(m[1]);
+    const images = files.filter(isImage);
+    const previews = images.slice(0, 9).map((m) => m[1] as string);
+    const text = [meta.description, meta.content, meta.title, meta.caption, meta.text, meta.grid_title]
+      .find((v) => typeof v === "string" && v.trim()) as string | undefined;
+    const uploader = [meta.username, meta.author?.name, meta.author?.nick, meta.user?.name, meta.owner_name, meta.pinner?.username]
+      .find((v) => typeof v === "string" && v.trim()) as string | undefined;
+    const site = String(meta.category ?? "gallery");
+
+    return {
+      ok: true,
+      info: {
+        kind: "gallery",
+        title: text ? text.replace(/\s+/g, " ").trim().slice(0, 120) : `${files.length} file${files.length > 1 ? "s" : ""} from ${site}`,
+        thumbnail: previews[0] ?? null,
+        duration: null,
+        uploader: uploader ?? null,
+        site: site.charAt(0).toUpperCase() + site.slice(1),
+        webpageUrl: url,
+        count: files.length,
+        heights: [],
+        galleryCount: files.length,
+        imageCount: images.length,
+        previews,
+      },
+    };
+  }
+
+  createJob(rawUrl: unknown, rawQuality: unknown, rawTitle?: unknown): Job {
     const url = this.validateUrl(rawUrl);
+    const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.replace(/\s+/g, " ").trim().slice(0, 120) : null;
     const quality: Quality = QUALITIES.includes(rawQuality as Quality) ? (rawQuality as Quality) : "best";
     const job: Job = {
       id: randomUUID(),
@@ -206,7 +332,7 @@ export class Engine {
       status: "queued",
       progress: null,
       stage: "Waiting in line",
-      title: null,
+      title,
       error: null,
       files: [],
       createdAt: Date.now(),
@@ -282,59 +408,137 @@ export class Engine {
     }
   }
 
-  private runJob(job: Job): Promise<void> {
+  private async runJob(job: Job): Promise<void> {
+    const dir = this.jobDir(job.id);
+    mkdirSync(dir, { recursive: true });
+    job.status = "downloading";
+    job.stage = "Starting";
+    await this.galleryReady;
+
+    let result: StepResult;
+    if (job.quality === "gallery") {
+      if (!this.gallery) {
+        result = { ok: false, error: 'Photo downloads need gallery-dl. Run "npm run setup" in the server folder.' };
+      } else result = await this.galleryStep(job, dir);
+    } else {
+      result = await this.videoStep(job, dir);
+      // No video in the post? Grab its photos instead.
+      if (!result.ok && this.gallery && job.quality !== "audio" && !this.wasCancelled(job) &&
+          /no video|isn't supported|image-only|nothing was downloaded/i.test(result.error)) {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+        const g = await this.galleryStep(job, dir);
+        if (g.ok) result = g;
+      }
+    }
+    if (this.wasCancelled(job)) return;
+
+    job.finishedAt = Date.now();
+    job.progress = null;
+    const files = listFiles(dir);
+    if (result.ok && files.length) {
+      job.status = "ready";
+      job.stage = files.length > 1 ? `${files.length} files ready` : "Ready";
+      job.files = files;
+      job.title ??= titleFromPath(files[0].name);
+    } else {
+      job.status = "error";
+      job.stage = "Failed";
+      job.error = result.ok
+        ? "Nothing was downloaded. The file may be bigger than the size limit, or the post has nothing to download."
+        : result.error;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  private wasCancelled(job: Job) {
+    return !this.jobs.has(job.id) || job.status === "cancelled";
+  }
+
+  /** Downloads video/audio with yt-dlp. */
+  private videoStep(job: Job, dir: string): Promise<StepResult> {
+    const args = [
+      ...this.baseArgs(),
+      ...this.qualityArgs(job.quality),
+      "--newline",
+      "--no-mtime",
+      "--no-part",
+      "-o", join(dir, "%(title).70B [%(id)s].%(ext)s"),
+    ];
+    if (this.opts.ffmpegPath) args.push("--ffmpeg-location", this.opts.ffmpegPath);
+    if (this.opts.maxFilesize) args.push("--max-filesize", this.opts.maxFilesize);
+    args.push("--", job.url);
+
+    let part = 0;
+    return this.stream(job, { cmd: this.opts.ytDlpPath, args: [], label: "yt-dlp" }, args, (line) => {
+      const dest = line.match(/^\[download\] Destination:\s*(.+)$/);
+      if (dest) {
+        part++;
+        job.title ??= titleFromPath(dest[1]);
+        job.status = "downloading";
+        job.progress = 0;
+        job.stage = part > 1 ? `Downloading (part ${part})` : "Downloading";
+        return;
+      }
+      const pct = line.match(/^\[download\]\s+(\d+(?:\.\d+)?)%/);
+      if (pct) {
+        job.status = "downloading";
+        job.progress = Math.min(100, parseFloat(pct[1]));
+        if (part === 0) job.stage = "Downloading";
+        return;
+      }
+      if (/^\[(Merger|ExtractAudio|VideoConvertor|VideoRemuxer|FixupM3u8|FixupM4a|FixupStretched|FixupDuplicateMoov)\]/.test(line)) {
+        job.status = "processing";
+        job.progress = null;
+        job.stage = line.startsWith("[ExtractAudio]") ? "Converting to MP3" : "Finishing up";
+      }
+    }).then((r) => (r.code === 0 ? { ok: true } : { ok: false, error: r.spawnError ?? friendlyError(r.stderr) }));
+  }
+
+  /** Downloads every photo/video in the post with gallery-dl. */
+  private galleryStep(job: Job, dir: string): Promise<StepResult> {
+    const args = [
+      ...this.galleryBaseArgs(),
+      "-D", dir,
+      "--no-mtime",
+      "--no-part",
+      "--", job.url,
+    ];
+    let count = 0;
+    job.status = "downloading";
+    job.progress = null;
+    job.stage = "Getting photos";
+    return this.stream(job, this.gallery!, args, (line) => {
+      // gallery-dl prints the path of each saved file ("# path" when skipped).
+      if (line && !line.startsWith("[")) {
+        count++;
+        job.stage = `Downloaded ${count} file${count > 1 ? "s" : ""}`;
+      }
+    }).then((r) => {
+      if (r.spawnError) return { ok: false, error: r.spawnError };
+      // gallery-dl exits non-zero when some files failed; keep whatever did download.
+      if (listFiles(dir).length) return { ok: true };
+      return { ok: false, error: galleryError(r.stderr) };
+    });
+  }
+
+  /** Runs a downloader for a job, feeding stdout lines to onLine. Handles timeout and cancel. */
+  private stream(
+    job: Job,
+    launcher: Launcher,
+    args: string[],
+    onLine: (line: string) => void,
+  ): Promise<{ code: number | null; stderr: string; spawnError?: string }> {
     return new Promise((resolve) => {
-      const dir = this.jobDir(job.id);
-      mkdirSync(dir, { recursive: true });
-      const args = [
-        ...this.baseArgs(),
-        ...this.qualityArgs(job.quality),
-        "--newline",
-        "--no-mtime",
-        "--no-part",
-        "-o", join(dir, "%(title).70B [%(id)s].%(ext)s"),
-      ];
-      if (this.opts.ffmpegPath) args.push("--ffmpeg-location", this.opts.ffmpegPath);
-      if (this.opts.maxFilesize) args.push("--max-filesize", this.opts.maxFilesize);
-      args.push("--", job.url);
-
-      job.status = "downloading";
-      job.stage = "Starting";
-      let part = 0;
       let stderr = "";
-
-      const proc = spawn(this.opts.ytDlpPath, args, { windowsHide: true });
+      let outBuf = "";
+      const proc = spawn(launcher.cmd, [...launcher.args, ...args], { windowsHide: true, env: childEnv() });
       this.procs.set(job.id, proc);
       const timeout = setTimeout(() => {
         stderr += "\nERROR: Took too long, stopped.";
         proc.kill("SIGKILL");
       }, this.opts.jobTimeoutMinutes * 60_000);
 
-      const onLine = (line: string) => {
-        const dest = line.match(/^\[download\] Destination:\s*(.+)$/);
-        if (dest) {
-          part++;
-          job.title ??= titleFromPath(dest[1]);
-          job.status = "downloading";
-          job.progress = 0;
-          job.stage = part > 1 ? `Downloading (part ${part})` : "Downloading";
-          return;
-        }
-        const pct = line.match(/^\[download\]\s+(\d+(?:\.\d+)?)%/);
-        if (pct) {
-          job.status = "downloading";
-          job.progress = Math.min(100, parseFloat(pct[1]));
-          if (part === 0) job.stage = "Downloading";
-          return;
-        }
-        if (/^\[(Merger|ExtractAudio|VideoConvertor|VideoRemuxer|FixupM3u8|FixupM4a|FixupStretched|FixupDuplicateMoov)\]/.test(line)) {
-          job.status = "processing";
-          job.progress = null;
-          job.stage = line.startsWith("[ExtractAudio]") ? "Converting to MP3" : "Finishing up";
-        }
-      };
-
-      let outBuf = "";
       proc.stdout.on("data", (chunk: Buffer) => {
         outBuf += chunk.toString("utf8");
         const lines = outBuf.split(/\r?\n|\r/);
@@ -346,37 +550,18 @@ export class Engine {
         if (stderr.length > 20_000) stderr = stderr.slice(-20_000);
       });
 
-      const finish = (code: number | null, spawnError?: Error) => {
+      let done = false;
+      const finish = (code: number | null, err?: Error) => {
+        if (done) return;
+        done = true;
         clearTimeout(timeout);
         this.procs.delete(job.id);
-        if (!this.jobs.has(job.id) || job.status === "cancelled") return resolve();
-        if (outBuf) onLine(outBuf.trim());
-        job.finishedAt = Date.now();
-        job.progress = null;
-
-        const files = existsSync(dir)
-          ? readdirSync(dir)
-              .filter((n) => !n.endsWith(".part") && !n.endsWith(".ytdl") && !/\.f\d+\.\w+$/.test(n))
-              .sort()
-              .map((name, index) => ({ index, name, size: statSync(join(dir, name)).size }))
-          : [];
-
-        if (code === 0 && files.length) {
-          job.status = "ready";
-          job.stage = files.length > 1 ? `${files.length} files ready` : "Ready";
-          job.files = files;
-          job.title ??= titleFromPath(files[0].name);
-        } else {
-          job.status = "error";
-          job.stage = "Failed";
-          job.error = spawnError
-            ? `Could not start yt-dlp (${spawnError.message}). Run "npm run setup" in the server folder.`
-            : code === 0
-              ? "Nothing was downloaded. The file may be bigger than the size limit, or the post has no video."
-              : friendlyError(stderr);
-          rmSync(dir, { recursive: true, force: true });
-        }
-        resolve();
+        if (outBuf.trim()) onLine(outBuf.trim());
+        resolve({
+          code,
+          stderr,
+          spawnError: err ? `Could not start ${launcher.label} (${err.message}). Run "npm run setup" in the server folder.` : undefined,
+        });
       };
       proc.on("error", (err) => finish(null, err));
       proc.on("close", (code) => finish(code));
@@ -385,7 +570,7 @@ export class Engine {
 
   private run(args: string[], timeoutMs: number): Promise<RunResult> {
     return new Promise((resolve, reject) => {
-      const proc = spawn(this.opts.ytDlpPath, args, { windowsHide: true });
+      const proc = spawn(this.opts.ytDlpPath, args, { windowsHide: true, env: childEnv() });
       let stdout = "";
       let stderr = "";
       const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
@@ -402,6 +587,85 @@ export class Engine {
     });
   }
 
+  /** Runs gallery-dl and collects its output. */
+  private runGallery(args: string[], timeoutMs: number): Promise<RunResult> {
+    const g = this.gallery;
+    if (!g) return Promise.resolve({ code: null, stdout: "", stderr: "gallery-dl is not installed" });
+    return new Promise((resolve) => {
+      const proc = spawn(g.cmd, [...g.args, ...args], { windowsHide: true, env: childEnv() });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+      proc.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+      proc.stderr.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
+      proc.on("error", (err) => {
+        clearTimeout(timer);
+        resolve({ code: null, stdout, stderr: String(err.message) });
+      });
+      proc.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+  }
+
+  private galleryBaseArgs(): string[] {
+    const args = ["--config-ignore", "--range", `1-${this.opts.maxGalleryItems}`];
+    if (this.opts.cookiesFile && existsSync(this.opts.cookiesFile)) args.push("--cookies", this.opts.cookiesFile);
+    return args;
+  }
+
+  /** Finds a working gallery-dl: given paths, GALLERYDL_PATH, PATH, then Python. */
+  private async detectGallery(): Promise<void> {
+    const candidates: Launcher[] = [];
+    for (const p of this.opts.galleryDlCandidates) if (p && existsSync(p)) candidates.push({ cmd: p, args: [], label: "gallery-dl" });
+    if (process.env.GALLERYDL_PATH) candidates.push({ cmd: process.env.GALLERYDL_PATH, args: [], label: "gallery-dl" });
+    candidates.push({ cmd: "gallery-dl", args: [], label: "gallery-dl" });
+    const pythons = process.platform === "win32" ? ["py", "python", "python3"] : ["python3", "python"];
+    for (const py of pythons) candidates.push({ cmd: py, args: ["-m", "gallery_dl"], label: "gallery-dl (Python)" });
+
+    for (const c of candidates) {
+      const ok = await new Promise<boolean>((resolve) => {
+        const proc = spawn(c.cmd, [...c.args, "--version"], { windowsHide: true, env: childEnv() });
+        const t = setTimeout(() => proc.kill("SIGKILL"), 15_000);
+        proc.on("error", () => (clearTimeout(t), resolve(false)));
+        proc.on("close", (code) => (clearTimeout(t), resolve(code === 0)));
+      });
+      if (ok) {
+        this.gallery = c;
+        return;
+      }
+    }
+    this.gallery = null;
+  }
+
+  private async updateGallery(): Promise<string> {
+    const g = this.gallery!;
+    const pipUpdate = async (cmd: string, pre: string[]) => {
+      const attempt = (extra: string[]) =>
+        new Promise<number | null>((resolve) => {
+          const proc = spawn(cmd, [...pre, "-m", "pip", "install", "-U", "gallery-dl", ...extra], { windowsHide: true, env: childEnv() });
+          proc.on("error", () => resolve(null));
+          proc.on("close", resolve);
+        });
+      if ((await attempt([])) === 0) return "updated";
+      if ((await attempt(["--user"])) === 0) return "updated";
+      if ((await attempt(["--break-system-packages"])) === 0) return "updated";
+      return "could not update (try: pip install -U gallery-dl)";
+    };
+    // Python module install
+    if (g.args[0] === "-m") return pipUpdate(g.cmd, []);
+    // Inside a virtualenv (Docker): use that venv's Python
+    const dirName = dirname(g.cmd);
+    for (const py of ["python3", "python", "python.exe"]) {
+      if (existsSync(join(dirName, py)) && g.cmd.includes(sep)) return pipUpdate(join(dirName, py), []);
+    }
+    // Standalone executable
+    const r = await this.runGallery(["-U"], 180_000);
+    const out = (r.stdout + "\n" + r.stderr).trim().split("\n").filter(Boolean);
+    return out[out.length - 1] ?? (r.code === 0 ? "updated" : "could not update");
+  }
+
   private cleanup() {
     const ttl = this.opts.fileTtlMinutes * 60_000;
     const now = Date.now();
@@ -412,6 +676,52 @@ export class Engine {
       }
     }
   }
+}
+
+type StepResult = { ok: true } | { ok: false; error: string };
+
+/** Hosts where posts are often photos or mixed photo/video carousels. */
+const PHOTO_SITES = [
+  "instagram.com", "pinterest.com", "pin.it", "x.com", "twitter.com", "reddit.com", "redd.it",
+  "tumblr.com", "bsky.app", "facebook.com", "threads.net", "threads.com", "imgur.com", "flickr.com",
+  "deviantart.com", "artstation.com", "vk.com", "weibo.com", "weibo.cn", "tiktok.com", "behance.net",
+  "unsplash.com", "danbooru.donmai.us", "mastodon.social", "lofter.com", "xiaohongshu.com", "xhslink.com",
+];
+
+function isPhotoSite(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return PHOTO_SITES.some((h) => host === h || host.endsWith("." + h));
+  } catch {
+    return false;
+  }
+}
+
+function listFiles(dir: string): { index: number; name: string; size: number }[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((n) => !n.startsWith(".") && !n.endsWith(".part") && !n.endsWith(".ytdl") && !/\.f\d+\.\w+$/.test(n))
+    .filter((n) => statSync(join(dir, n)).isFile())
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    .map((name, index) => ({ index, name, size: statSync(join(dir, name)).size }));
+}
+
+/** Child processes: make Python print UTF-8 so titles with emoji don't break on Windows. */
+function childEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" };
+}
+
+/** Turns gallery-dl's error output into something a person can act on. */
+export function galleryError(stderr: string): string {
+  const low = stderr.toLowerCase();
+  if (low.includes("unsupported url") || low.includes("no suitable extractor"))
+    return "Nothing downloadable was found at this link (no video or photos).";
+  if (low.includes("login") || low.includes("authoriz") || low.includes("authenticat") || low.includes("cookies") || low.includes("401") || low.includes("403"))
+    return "This site needs you to be logged in for this post. Add a cookies file (see README).";
+  if (low.includes("404") || low.includes("not found")) return "The post wasn't found. It may have been deleted or be private.";
+  if (low.includes("429") || low.includes("rate limit")) return "The site is rate-limiting this server. Try again in a few minutes.";
+  const errLine = stderr.split("\n").map((l) => l.trim()).filter((l) => /\[error\]/i.test(l)).pop();
+  return errLine ? errLine.replace(/^\[[^\]]*\]\[error\]\s*/i, "") : "No photos or videos were found in this post.";
 }
 
 function titleFromPath(p: string): string {
