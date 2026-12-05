@@ -1,6 +1,8 @@
 import type { Quality } from "./sites";
 
 export interface MediaInfo {
+  /** "video" = yt-dlp found video; "gallery" = photos (or mixed) via gallery-dl */
+  kind: "video" | "gallery";
   title: string;
   thumbnail: string | null;
   duration: number | null;
@@ -9,6 +11,10 @@ export interface MediaInfo {
   webpageUrl: string;
   count: number;
   heights: number[];
+  /** Photos + videos gallery-dl can grab from this post (null = not available) */
+  galleryCount: number | null;
+  imageCount: number;
+  previews: string[];
 }
 
 export interface JobFile {
@@ -34,6 +40,7 @@ export interface Job {
 export interface Health {
   ok: boolean;
   ytdlp: string;
+  galleryDl?: string;
   needsKey: boolean;
 }
 
@@ -125,8 +132,8 @@ export class Api {
     return this.request<MediaInfo>("/api/info", { method: "POST", body: JSON.stringify({ url }) });
   }
 
-  createJob(url: string, quality: Quality) {
-    return this.request<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url, quality }) });
+  createJob(url: string, quality: Quality, title?: string) {
+    return this.request<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url, quality, title }) });
   }
 
   job(id: string) {
@@ -139,6 +146,14 @@ export class Api {
 
   update() {
     return this.request<{ message: string; version: string }>("/api/update", { method: "POST" });
+  }
+
+  /** All files of a job in one ZIP. */
+  zipUrl(jobId: string) {
+    const key = this.cfg.accessKey ? `?key=${encodeURIComponent(this.cfg.accessKey)}` : "";
+    const path = `/api/jobs/${encodeURIComponent(jobId)}/zip${key}`;
+    const base = this.base();
+    return base ? base + path : new URL(path, window.location.origin).toString();
   }
 
   /** Direct link to a finished file (the key goes in the query because plain links can't send headers). */
