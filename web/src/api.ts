@@ -59,7 +59,8 @@ export function loadConfig(): ServerConfig {
   try {
     const saved = JSON.parse(raw) as Partial<ServerConfig>;
     return {
-      baseUrl: typeof saved.baseUrl === "string" ? saved.baseUrl : fallback.baseUrl,
+      // A blank saved URL falls back to the built-in VITE_API_URL.
+      baseUrl: typeof saved.baseUrl === "string" && saved.baseUrl.trim() ? saved.baseUrl : fallback.baseUrl,
       accessKey: typeof saved.accessKey === "string" ? saved.accessKey : "",
     };
   } catch {
