@@ -7,6 +7,7 @@ import { Engine, createApp, findFfmpeg } from "./app-server/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const EXE = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
+const GALLERY_EXE = process.platform === "win32" ? "gallery-dl.exe" : "gallery-dl";
 
 let win = null;
 let server = null;
@@ -24,13 +25,19 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(start);
 }
 
-/** yt-dlp lives in the user's data folder so "Update yt-dlp" can replace it. */
-function prepareYtDlp() {
-  const bundled = app.isPackaged ? join(process.resourcesPath, "bin", EXE) : join(here, "bin", EXE);
+/**
+ * The downloaders live in the user's data folder so "Update" can replace them.
+ * Returns the path, or null if this one isn't bundled (gallery-dl on macOS uses Python instead).
+ */
+function prepareTool(exe, required) {
+  const bundled = app.isPackaged ? join(process.resourcesPath, "bin", exe) : join(here, "bin", exe);
   const userBin = join(app.getPath("userData"), "bin");
-  const target = join(userBin, EXE);
+  const target = join(userBin, exe);
   if (!existsSync(target)) {
-    if (!existsSync(bundled)) throw new Error(`yt-dlp not found at ${bundled}. Run "npm run prepare-app".`);
+    if (!existsSync(bundled)) {
+      if (required) throw new Error(`${exe} not found at ${bundled}. Run "npm run prepare-app".`);
+      return null;
+    }
     mkdirSync(userBin, { recursive: true });
     copyFileSync(bundled, target);
     if (process.platform !== "win32") chmodSync(target, 0o755);
@@ -47,8 +54,10 @@ function uniquePath(dir, filename) {
 }
 
 async function start() {
+  const galleryDl = prepareTool(GALLERY_EXE, false);
   engine = new Engine({
-    ytDlpPath: prepareYtDlp(),
+    ytDlpPath: prepareTool(EXE, true),
+    galleryDlCandidates: galleryDl ? [galleryDl] : [],
     ffmpegPath: findFfmpeg(),
     workDir: join(app.getPath("temp"), "grabber-jobs"),
     maxConcurrent: 3,
