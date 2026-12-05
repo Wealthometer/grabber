@@ -73,7 +73,7 @@ export function formatBytes(n: number): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-export type Quality = "best" | "1080" | "720" | "480" | "360" | "audio";
+export type Quality = "best" | "1080" | "720" | "480" | "360" | "audio" | "gallery";
 
 export const QUALITY_LABELS: Record<Quality, string> = {
   best: "Best",
@@ -82,6 +82,7 @@ export const QUALITY_LABELS: Record<Quality, string> = {
   "480": "480p",
   "360": "360p",
   audio: "MP3",
+  gallery: "All photos & videos",
 };
 
 /** Which quality buttons make sense for a video with these heights. */
