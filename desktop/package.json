@@ -17,7 +17,8 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^5.1.0",
-    "ffmpeg-static": "^5.2.0"
+    "ffmpeg-static": "^5.2.0",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
     "electron": "^45.0.0",
@@ -26,13 +27,43 @@
   "build": {
     "appId": "com.grabber.desktop",
     "productName": "Grabber",
-    "directories": { "output": "release", "buildResources": "build" },
-    "files": ["main.mjs", "preload.cjs", "app-server/**", "app-web/**", "package.json"],
-    "asarUnpack": ["node_modules/ffmpeg-static/**"],
-    "extraResources": [{ "from": "bin", "to": "bin" }],
-    "win": { "target": "nsis", "icon": "build/icon.png" },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true },
-    "mac": { "target": "dmg", "icon": "build/icon.png", "category": "public.app-category.utilities" },
-    "linux": { "target": "AppImage", "icon": "build/icon.png", "category": "Utility" }
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "app-server/**",
+      "app-web/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "build/icon.png",
+      "category": "public.app-category.utilities"
+    },
+    "linux": {
+      "target": "AppImage",
+      "icon": "build/icon.png",
+      "category": "Utility"
+    }
   }
 }
