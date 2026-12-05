@@ -481,3 +481,36 @@ h3 {
     width: 104px;
   }
 }
+
+/* ---------- photo posts ---------- */
+.previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+}
+.previews img,
+.previews span {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.previews span {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-weight: 700;
+}
+.qualities .wide {
+  flex-basis: 100%;
+}
+a.primary.zip {
+  display: flex;
+  margin-top: 12px;
+  border-radius: 11px;
+  padding: 12px 18px;
+  text-decoration: none;
+  font-weight: 700;
+}
