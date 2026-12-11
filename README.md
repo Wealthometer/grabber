@@ -52,6 +52,8 @@ Open http://localhost:3000, paste a link, and download. The server serves the we
 - Paste any post link. If it has no video, the app automatically looks for photos instead.
 - **Several files** (a carousel or a multi-photo tweet) → on the website and desktop app they come as **one ZIP**. Each file also has its own **Save** button. On the Android app each photo goes straight into the gallery (album "Grabber"), because phones don't open ZIPs nicely.
 - **Mixed posts** (photos + videos) show an extra **All photos & videos** button.
+- **Pick what you want**: a carousel shows every photo/video as a tile, all ticked. Tap tiles to untick the ones you don't want, then **Download N selected**, or **All** for everything. Only the picked files are downloaded.
+- **YouTube posts** (`youtube.com/post/...`, single or multi-image) are read directly by the server, since yt-dlp and gallery-dl don't handle them.
 - Photos need **gallery-dl**. `npm run setup` installs it: a standalone program on Windows/Linux, or through Python's pip on macOS. If it can't, install Python and run `pip install -U gallery-dl`. Videos keep working without it. The server log says `gallery-dl: ... (photo downloads on)` when it's found.
 
 ---
@@ -194,7 +196,7 @@ All endpoints are under `/api` and need the `X-Access-Key` header (or `?key=`) w
 |---|---|---|
 | `GET /api/health` | | `{ ok, ytdlp, galleryDl, needsKey }` (no key needed) |
 | `POST /api/info` | `{ url }` | title, thumbnail, duration, site, available heights |
-| `POST /api/jobs` | `{ url, quality, title? }` (`best`, `1080`, `720`, `480`, `360`, `audio`, `gallery`) | a job |
+| `POST /api/jobs` | `{ url, quality, title?, items? }` (`best`, `1080`, `720`, `480`, `360`, `audio`, `gallery`; `items` = 1-based positions from `/api/info`'s `items`, gallery only, omit for all) | a job |
 | `GET /api/jobs/:id` | | job with `status`, `progress`, `stage`, `files` |
 | `GET /api/jobs/:id/files/:index` | | the file (as a download) |
 | `GET /api/jobs/:id/zip` | | every file of the job in one ZIP |

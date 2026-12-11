@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
+import { downloadImage, fetchYouTubePost, sizedImage, youTubePostId } from "./youtubePost.js";
 
 /** Video qualities, "audio" (MP3), or "gallery" (every photo + video in the post, via gallery-dl). */
 export type Quality = "best" | "1080" | "720" | "480" | "360" | "audio" | "gallery";
@@ -21,6 +22,8 @@ export interface Job {
   id: string;
   url: string;
   quality: Quality;
+  /** For "gallery": 1-based positions of the items to download (null = all). */
+  items: number[] | null;
   status: JobStatus;
   /** 0-100 for the part currently downloading, null when unknown */
   progress: number | null;
@@ -31,6 +34,15 @@ export interface Job {
   files: JobFile[];
   createdAt: number;
   finishedAt: number | null;
+}
+
+/** One photo or video inside a post (carousel slide). */
+export interface MediaItem {
+  /** 1-based position in the post; send these back in createJob's items to pick slides. */
+  index: number;
+  type: "image" | "video";
+  /** Small image to show for this item (the photo itself, or a video's cover), if known. */
+  thumb: string | null;
 }
 
 export interface MediaInfo {
@@ -52,6 +64,8 @@ export interface MediaInfo {
   imageCount: number;
   /** A few image URLs for a preview grid */
   previews: string[];
+  /** Every photo/video gallery-dl found, in order (empty when gallery-dl wasn't used). */
+  items: MediaItem[];
 }
 
 /** How to start gallery-dl: a command plus any leading args (e.g. python -m gallery_dl). */
@@ -208,6 +222,8 @@ export class Engine {
    */
   async info(rawUrl: unknown): Promise<MediaInfo> {
     const url = this.validateUrl(rawUrl);
+    const ytPost = youTubePostId(url);
+    if (ytPost) return this.youTubePostInfo(url, ytPost);
     await this.galleryReady;
     const photoSite = this.gallery && isPhotoSite(url);
     const [video, gallery] = await Promise.all([
@@ -224,6 +240,7 @@ export class Engine {
         galleryCount: usefulGallery ? g.count : null,
         imageCount: usefulGallery ? g.imageCount : 0,
         previews: usefulGallery ? g.previews : [],
+        items: usefulGallery ? g.items : [],
       };
     }
 
@@ -275,6 +292,7 @@ export class Engine {
         galleryCount: null,
         imageCount: 0,
         previews: [],
+        items: [],
       },
     };
   }
@@ -296,6 +314,10 @@ export class Engine {
     const isImage = (m: any[]) => IMAGE_EXT.test(String(m[2]?.extension ?? "")) || /\.(jpe?g|png|webp|gif)(\?|$)/i.test(m[1]);
     const images = files.filter(isImage);
     const previews = images.slice(0, 9).map((m) => m[1] as string);
+    const items: MediaItem[] = files.map((m, i) => {
+      const image = isImage(m);
+      return { index: i + 1, type: image ? "image" : "video", thumb: image ? (m[1] as string) : videoThumb(m[2]) };
+    });
     const text = [meta.description, meta.content, meta.title, meta.caption, meta.text, meta.grid_title]
       .find((v) => typeof v === "string" && v.trim()) as string | undefined;
     const uploader = [meta.username, meta.author?.name, meta.author?.nick, meta.user?.name, meta.owner_name, meta.pinner?.username]
@@ -317,18 +339,51 @@ export class Engine {
         galleryCount: files.length,
         imageCount: images.length,
         previews,
+        items,
       },
     };
   }
 
-  createJob(rawUrl: unknown, rawQuality: unknown, rawTitle?: unknown): Job {
+  /** YouTube community post: images read from the page itself. */
+  private async youTubePostInfo(url: string, id: string): Promise<MediaInfo> {
+    let post;
+    try {
+      post = await fetchYouTubePost(id);
+    } catch (e) {
+      throw new UserError(e instanceof Error ? e.message : String(e), 422);
+    }
+    const images = post.images.slice(0, this.opts.maxGalleryItems);
+    if (!images.length) {
+      throw new UserError("This YouTube post has no photos. If it links a video, paste the video's link instead.", 422);
+    }
+    const thumbs = images.map((u) => sizedImage(u, "s400"));
+    return {
+      kind: "gallery",
+      title: post.text ? post.text.replace(/\s+/g, " ").slice(0, 120) : `${images.length} photo${images.length > 1 ? "s" : ""} from YouTube`,
+      thumbnail: thumbs[0],
+      duration: null,
+      uploader: post.author,
+      site: "YouTube",
+      webpageUrl: url,
+      count: images.length,
+      heights: [],
+      galleryCount: images.length,
+      imageCount: images.length,
+      previews: thumbs.slice(0, 9),
+      items: thumbs.map((thumb, i) => ({ index: i + 1, type: "image" as const, thumb })),
+    };
+  }
+
+  createJob(rawUrl: unknown, rawQuality: unknown, rawTitle?: unknown, rawItems?: unknown): Job {
     const url = this.validateUrl(rawUrl);
     const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.replace(/\s+/g, " ").trim().slice(0, 120) : null;
     const quality: Quality = QUALITIES.includes(rawQuality as Quality) ? (rawQuality as Quality) : "best";
+    const items = quality === "gallery" ? this.parseItems(rawItems) : null;
     const job: Job = {
       id: randomUUID(),
       url,
       quality,
+      items,
       status: "queued",
       progress: null,
       stage: "Waiting in line",
@@ -342,6 +397,19 @@ export class Engine {
     this.queue.push(job.id);
     this.pump();
     return job;
+  }
+
+  /** Validates a list of 1-based item positions. Missing/empty = everything. */
+  private parseItems(raw: unknown): number[] | null {
+    if (raw == null) return null;
+    if (!Array.isArray(raw)) throw new UserError("items must be a list of numbers.");
+    const max = this.opts.maxGalleryItems;
+    const unique = [...new Set(raw)];
+    if (!unique.every((n) => Number.isInteger(n) && n >= 1 && n <= max)) {
+      throw new UserError(`items must be whole numbers from 1 to ${max}.`);
+    }
+    if (!unique.length) return null;
+    return (unique as number[]).sort((a, b) => a - b);
   }
 
   getJob(id: string): Job | undefined {
@@ -416,7 +484,10 @@ export class Engine {
     await this.galleryReady;
 
     let result: StepResult;
-    if (job.quality === "gallery") {
+    const ytPost = youTubePostId(job.url);
+    if (ytPost) {
+      result = await this.youTubePostStep(job, dir, ytPost);
+    } else if (job.quality === "gallery") {
       if (!this.gallery) {
         result = { ok: false, error: 'Photo downloads need gallery-dl. Run "npm run setup" in the server folder.' };
       } else result = await this.galleryStep(job, dir);
@@ -498,7 +569,7 @@ export class Engine {
   /** Downloads every photo/video in the post with gallery-dl. */
   private galleryStep(job: Job, dir: string): Promise<StepResult> {
     const args = [
-      ...this.galleryBaseArgs(),
+      ...this.galleryBaseArgs(job.items),
       "-D", dir,
       "--no-mtime",
       "--no-part",
@@ -507,7 +578,7 @@ export class Engine {
     let count = 0;
     job.status = "downloading";
     job.progress = null;
-    job.stage = "Getting photos";
+    job.stage = job.items ? `Getting ${job.items.length} selected file${job.items.length > 1 ? "s" : ""}` : "Getting photos";
     return this.stream(job, this.gallery!, args, (line) => {
       // gallery-dl prints the path of each saved file ("# path" when skipped).
       if (line && !line.startsWith("[")) {
@@ -520,6 +591,34 @@ export class Engine {
       if (listFiles(dir).length) return { ok: true };
       return { ok: false, error: galleryError(r.stderr) };
     });
+  }
+
+  /** Saves the chosen images of a YouTube post. */
+  private async youTubePostStep(job: Job, dir: string, id: string): Promise<StepResult> {
+    job.status = "downloading";
+    job.progress = null;
+    job.stage = "Getting photos";
+    try {
+      const post = await fetchYouTubePost(id);
+      const wanted = post.images
+        .slice(0, this.opts.maxGalleryItems)
+        .map((url, i) => ({ url, n: i + 1 }))
+        .filter((x) => !job.items || job.items.includes(x.n));
+      if (!wanted.length) return { ok: false, error: "This YouTube post has no photos." };
+      job.title ??= post.text ? post.text.replace(/\s+/g, " ").slice(0, 120) : null;
+      let done = 0;
+      for (const { url, n } of wanted) {
+        if (this.wasCancelled(job)) return { ok: false, error: "Cancelled" };
+        await downloadImage(url, dir, `${id}_${n}`);
+        done++;
+        job.progress = Math.round((done / wanted.length) * 100);
+        job.stage = `Downloaded ${done} of ${wanted.length}`;
+      }
+      return { ok: true };
+    } catch (e) {
+      if (listFiles(dir).length) return { ok: true }; // keep what did download
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   /** Runs a downloader for a job, feeding stdout lines to onLine. Handles timeout and cancel. */
@@ -609,8 +708,10 @@ export class Engine {
     });
   }
 
-  private galleryBaseArgs(): string[] {
-    const args = ["--config-ignore", "--range", `1-${this.opts.maxGalleryItems}`];
+  /** items: 1-based positions to keep (null = the first maxGalleryItems). */
+  private galleryBaseArgs(items: number[] | null = null): string[] {
+    const range = items?.length ? toRanges(items) : `1-${this.opts.maxGalleryItems}`;
+    const args = ["--config-ignore", "--range", range];
     if (this.opts.cookiesFile && existsSync(this.opts.cookiesFile)) args.push("--cookies", this.opts.cookiesFile);
     return args;
   }
@@ -695,6 +796,28 @@ function isPhotoSite(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** [1,2,3,5,7,8] -> "1-3,5,7-8" (gallery-dl's --range format). Expects sorted, unique numbers. */
+export function toRanges(nums: number[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < nums.length; i++) {
+    const start = nums[i];
+    while (i + 1 < nums.length && nums[i + 1] === nums[i] + 1) i++;
+    parts.push(start === nums[i] ? String(start) : `${start}-${nums[i]}`);
+  }
+  return parts.join(",");
+}
+
+/** Best guess at a cover image for a video in gallery-dl's metadata. */
+function videoThumb(meta: any): string | null {
+  if (!meta || typeof meta !== "object") return null;
+  const candidates = [
+    meta.display_url, meta.thumbnail, meta.thumbnail_url, meta.cover, meta.preview, meta.poster,
+    meta.video?.cover, meta.video?.thumbnail, meta.image?.url, meta.images?.orig?.url,
+  ];
+  const hit = candidates.find((v) => typeof v === "string" && /^https?:\/\//.test(v));
+  return hit ?? null;
 }
 
 function listFiles(dir: string): { index: number; name: string; size: number }[] {

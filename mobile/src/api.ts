@@ -1,6 +1,14 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { Quality } from "./sites";
 
+/** One photo or video inside a post (carousel slide). */
+export interface MediaItem {
+  /** 1-based position in the post */
+  index: number;
+  type: "image" | "video";
+  thumb: string | null;
+}
+
 export interface MediaInfo {
   /** "video" = yt-dlp found video; "gallery" = photos (or mixed) via gallery-dl */
   kind: "video" | "gallery";
@@ -15,6 +23,8 @@ export interface MediaInfo {
   galleryCount: number | null;
   imageCount: number;
   previews: string[];
+  /** Every photo/video in the post, for picking which ones to download (may be missing on older servers). */
+  items?: MediaItem[];
 }
 
 export interface JobFile {
@@ -127,8 +137,9 @@ export class Api {
     return this.request<MediaInfo>("/api/info", { method: "POST", body: JSON.stringify({ url }) });
   }
 
-  createJob(url: string, quality: Quality, title?: string) {
-    return this.request<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url, quality, title }) });
+  /** items: 1-based positions of the photos/videos to keep (gallery only; omit for all). */
+  createJob(url: string, quality: Quality, title?: string, items?: number[]) {
+    return this.request<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url, quality, title, items }) });
   }
 
   job(id: string) {

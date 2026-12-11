@@ -72,6 +72,8 @@ function App() {
   const [saving, setSaving] = useState<{ index: number; total: number; fraction: number } | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  /** Which carousel items (1-based) are ticked for download. */
+  const [selected, setSelected] = useState<Set<number>>(new Set());
   const savedJob = useRef<string | null>(null);
   const pendingShare = useRef<string | null>(null);
 
@@ -89,6 +91,20 @@ function App() {
     const u = extractUrl(link);
     return u ? detectPlatform(u) : null;
   }, [link]);
+
+  const items = info?.items ?? [];
+  const canPick = items.length > 1;
+  // Everything starts ticked whenever a new post loads.
+  useEffect(() => setSelected(new Set((info?.items ?? []).map((i) => i.index))), [info]);
+  const toggleItem = (index: number) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  /** Ticked items, or undefined when everything is ticked (= download all). */
+  const pickedItems = () => (selected.size && selected.size < items.length ? [...selected] : undefined);
 
   const showError = useCallback((e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
@@ -120,11 +136,11 @@ function App() {
   );
 
   const startDownload = useCallback(
-    async (url: string, quality: Quality, title?: string) => {
+    async (url: string, quality: Quality, title?: string, picked?: number[]) => {
       setError(null);
       setSavedMsg(null);
       try {
-        setJob(await api.createJob(url, quality, title));
+        setJob(await api.createJob(url, quality, title, picked));
       } catch (e) {
         showError(e);
       }
@@ -323,7 +339,55 @@ function App() {
                   <Text style={s.small}>{describe(info)}</Text>
                 </View>
               </View>
-              {info.previews.length > 1 && (
+              {canPick && (
+                <>
+                  <View style={s.pickHead}>
+                    <Text style={s.small}>
+                      {selected.size} of {items.length} selected · tap to choose
+                    </Text>
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() =>
+                        setSelected(selected.size === items.length ? new Set() : new Set(items.map((i) => i.index)))
+                      }
+                    >
+                      <Text style={[s.linkBtn, { marginTop: 0 }]}>
+                        {selected.size === items.length ? "Select none" : "Select all"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <View style={s.previews}>
+                    {items.map((it) => {
+                      const on = selected.has(it.index);
+                      return (
+                        <Pressable
+                          key={it.index}
+                          onPress={() => toggleItem(it.index)}
+                          style={[s.tile, on && s.tileOn]}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: on }}
+                          accessibilityLabel={`${it.type === "video" ? "Video" : "Photo"} ${it.index}`}
+                        >
+                          {it.thumb ? (
+                            <Image source={{ uri: it.thumb }} style={s.tileImg} />
+                          ) : (
+                            <View style={[s.tileImg, s.center]}>
+                              <Text style={s.muted}>{it.type === "video" ? "▶" : "🖼"}</Text>
+                            </View>
+                          )}
+                          <Text style={[s.tileTag, { left: 4, bottom: 4 }]}>
+                            {it.type === "video" && it.thumb ? `▶ ${it.index}` : it.index}
+                          </Text>
+                          <View style={[s.tileCheck, on && s.tileCheckOn]}>
+                            {on && <Text style={s.tileCheckMark}>✓</Text>}
+                          </View>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
+              {!canPick && info.previews.length > 1 && (
                 <View style={s.previews}>
                   {info.previews.map((src, i) => (
                     <Image key={src + i} source={{ uri: src }} style={s.preview} />
@@ -332,12 +396,30 @@ function App() {
               )}
               <View style={s.qualities}>
                 {info.kind === "gallery" ? (
-                  <Btn
-                    title={info.count > 1 ? `Download all ${info.count}` : "Download"}
-                    disabled={busy || !!saving}
-                    onPress={() => startDownload(extractUrl(link)!, "gallery", info.title)}
-                    style={{ flexGrow: 1 }}
-                  />
+                  <>
+                    <Btn
+                      title={
+                        canPick && selected.size === 0
+                          ? "Pick at least one"
+                          : canPick && selected.size < items.length
+                            ? `Download ${selected.size} selected`
+                            : info.count > 1
+                              ? `Download all ${info.count}`
+                              : "Download"
+                      }
+                      disabled={busy || !!saving || (canPick && selected.size === 0)}
+                      onPress={() => startDownload(extractUrl(link)!, "gallery", info.title, pickedItems())}
+                      style={{ flexGrow: 1 }}
+                    />
+                    {canPick && selected.size < items.length && (
+                      <Btn
+                        title={`All ${items.length}`}
+                        kind="secondary"
+                        disabled={busy || !!saving}
+                        onPress={() => startDownload(extractUrl(link)!, "gallery", info.title)}
+                      />
+                    )}
+                  </>
                 ) : (
                   <>
                     {qualityOptions(info.heights).map((q) => (
@@ -356,6 +438,14 @@ function App() {
                         kind="secondary"
                         disabled={busy || !!saving}
                         onPress={() => startDownload(extractUrl(link)!, "gallery", info.title)}
+                        style={{ flexBasis: "100%" }}
+                      />
+                    )}
+                    {canPick && selected.size > 0 && selected.size < items.length && (
+                      <Btn
+                        title={`Download ${selected.size} selected`}
+                        disabled={busy || !!saving}
+                        onPress={() => startDownload(extractUrl(link)!, "gallery", info.title, pickedItems())}
                         style={{ flexBasis: "100%" }}
                       />
                     )}
@@ -654,6 +744,36 @@ const s = StyleSheet.create({
   qualities: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 14 },
   previews: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 12 },
   preview: { width: 72, height: 72, borderRadius: 8, backgroundColor: C.panel2 },
+  pickHead: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 12 },
+  tile: { width: 76, height: 76, borderRadius: 10, borderWidth: 2, borderColor: "transparent", overflow: "hidden", opacity: 0.45 },
+  tileOn: { borderColor: C.accent, opacity: 1 },
+  tileImg: { width: "100%", height: "100%", backgroundColor: C.panel2 },
+  tileTag: {
+    position: "absolute",
+    color: "#fff",
+    fontSize: 11,
+    fontWeight: "700",
+    backgroundColor: "#000a",
+    borderRadius: 99,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    overflow: "hidden",
+  },
+  tileCheck: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "#fff",
+    backgroundColor: "#0008",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tileCheckOn: { backgroundColor: C.accent, borderColor: C.accent },
+  tileCheckMark: { color: "#fff", fontSize: 11, fontWeight: "800" },
   jobHead: { flexDirection: "row", alignItems: "center", gap: 10 },
   bar: { marginTop: 12, height: 8, backgroundColor: C.panel2, borderRadius: 99, overflow: "hidden", justifyContent: "center" },
   barFill: { height: 8, backgroundColor: C.accent, borderRadius: 99 },

@@ -20,6 +20,7 @@ function publicJob(job: Job) {
     id: job.id,
     url: job.url,
     quality: job.quality,
+    items: job.items,
     status: job.status,
     progress: job.progress,
     stage: job.stage,
@@ -104,7 +105,7 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
 
   app.post("/api/jobs", (req, res, next) => {
     try {
-      const job = engine.createJob(req.body?.url, req.body?.quality, req.body?.title);
+      const job = engine.createJob(req.body?.url, req.body?.quality, req.body?.title, req.body?.items);
       res.status(201).json(publicJob(job));
     } catch (e) {
       next(e);
