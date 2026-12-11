@@ -20,6 +20,58 @@ interface DesktopBridge {
 }
 const desktop = (window as unknown as { grabberDesktop?: DesktopBridge }).grabberDesktop;
 
+type Theme = "dark" | "light";
+const THEME_KEY = "grabber.theme";
+
+/** Light/dark: follows the device until the person picks one, then remembers it. */
+function useTheme(): [Theme, () => void] {
+  const [theme, setTheme] = useState<Theme>(() =>
+    document.documentElement.dataset.theme === "light" ? "light" : "dark",
+  );
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#f5f5f7" : "#000000");
+  }, [theme]);
+  // Keep following the device setting while the person hasn't chosen.
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => {
+      if (!readStorage(THEME_KEY)) setTheme(mq.matches ? "light" : "dark");
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const toggle = () =>
+    setTheme((t) => {
+      const next = t === "dark" ? "light" : "dark";
+      writeStorage(THEME_KEY, next);
+      return next;
+    });
+  return [theme, toggle];
+}
+
+function ThemeIcon({ theme }: { theme: Theme }) {
+  // Shows what you'll switch to: a sun in dark mode, a moon in light mode.
+  return theme === "dark" ? (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <circle cx="12" cy="12" r="4.5" />
+      <path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden>
+      <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" />
+    </svg>
+  );
+}
+
+type Mode = "video" | "audio" | "photos";
+const MODES: { id: Mode; label: string; hint: string }[] = [
+  { id: "video", label: "Video", hint: "Saves the video in the quality you pick" },
+  { id: "audio", label: "Audio", hint: "Saves just the sound as an MP3" },
+  { id: "photos", label: "Photos", hint: "Saves every photo in the post, as a ZIP when there are several" },
+];
+
 interface HistoryItem {
   url: string;
   title: string;
@@ -27,35 +79,120 @@ interface HistoryItem {
   at: number;
 }
 const HISTORY_KEY = "grabber.history";
+const MODE_KEY = "grabber.mode";
+
+function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function writeStorage(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 function loadHistory(): HistoryItem[] {
   try {
-    const v = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]");
+    const v = JSON.parse(readStorage(HISTORY_KEY) ?? "[]");
     return Array.isArray(v) ? v : [];
   } catch {
     return [];
   }
 }
 function storeHistory(items: HistoryItem[]) {
-  try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, 30)));
-  } catch {
-    /* ignore */
-  }
+  writeStorage(HISTORY_KEY, JSON.stringify(items.slice(0, 30)));
 }
 
-function describe(info: MediaInfo): string {
+function loadMode(): Mode {
+  const m = readStorage(MODE_KEY);
+  return m === "audio" || m === "photos" ? m : "video";
+}
+
+function plural(n: number, word: string) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** Short facts about a post, e.g. ["Pinterest", "2 photos"]. */
+function facts(info: MediaInfo): string[] {
   const parts: string[] = [info.site];
   if (info.uploader) parts.push(info.uploader);
   if (info.kind === "gallery") {
     const videos = info.count - info.imageCount;
-    if (info.imageCount) parts.push(`${info.imageCount} photo${info.imageCount > 1 ? "s" : ""}`);
-    if (videos > 0) parts.push(`${videos} video${videos > 1 ? "s" : ""}`);
+    if (info.imageCount) parts.push(plural(info.imageCount, "photo"));
+    if (videos > 0) parts.push(plural(videos, "video"));
   } else {
     if (info.duration) parts.push(formatDuration(info.duration));
-    if (info.count > 1) parts.push(`${info.count} videos`);
+    if (info.count > 1) parts.push(plural(info.count, "video"));
   }
-  return parts.join(" · ");
+  return parts;
+}
+
+interface Action {
+  quality: Quality;
+  label: string;
+  /** 1-based carousel items to keep; omitted = everything */
+  picked?: number[];
+  disabled?: boolean;
+}
+
+/** The carousel picker's state, when the post has several items. */
+interface Pick {
+  selected: number[];
+  total: number;
+}
+
+/** The gallery download, respecting which carousel items are ticked. */
+function galleryAction(count: number, pick: Pick | null): Action | null {
+  if (!count) return null;
+  if (!pick) return { quality: "gallery", label: count > 1 ? `Download all ${count}` : "Download photo" };
+  const n = pick.selected.length;
+  if (n === 0) return { quality: "gallery", label: "Pick at least one", disabled: true };
+  if (n === pick.total) return { quality: "gallery", label: `Download all ${pick.total}` };
+  return { quality: "gallery", label: `Download ${n} selected`, picked: pick.selected };
+}
+
+/** What the big button does for this post in this mode, plus the other choices. */
+function actionsFor(
+  info: MediaInfo,
+  mode: Mode,
+  pick: Pick | null,
+): { main: Action | null; note: string | null; more: Action[] } {
+  const photoCount = (info.kind === "gallery" ? info.count : info.galleryCount) ?? 0;
+  const photos = galleryAction(photoCount, pick);
+  // When only some items are ticked, still offer a one-tap "everything".
+  const everything: Action[] =
+    pick && pick.selected.length !== pick.total ? [{ quality: "gallery", label: `All ${pick.total}` }] : [];
+  if (info.kind === "gallery") {
+    const note = mode === "video" || mode === "audio" ? "This post has photos, no video." : null;
+    return { main: photos, note, more: everything };
+  }
+  const videoActions: Action[] = qualityOptions(info.heights)
+    .filter((q) => q !== "audio")
+    .map((q) => ({ quality: q, label: q === "best" ? "Best quality" : QUALITY_LABELS[q] }));
+  const mp3: Action = { quality: "audio", label: "MP3 audio" };
+
+  if (mode === "audio") {
+    return { main: { quality: "audio", label: "Download MP3" }, note: null, more: [...videoActions, ...(photos ? [photos] : [])] };
+  }
+  if (mode === "photos") {
+    if (photos) return { main: photos, note: null, more: [...everything, ...videoActions, mp3] };
+    return { main: null, note: "No photos in this post. You can save the video instead.", more: [...videoActions, mp3] };
+  }
+  const [best, ...rest] = videoActions;
+  return {
+    main: { quality: best.quality, label: "Download video" },
+    note: null,
+    more: [
+      ...rest,
+      mp3,
+      ...(photos ? [photos.picked ? photos : { ...photos, label: `All photos & videos (${photoCount})` }] : []),
+    ],
+  };
 }
 
 function triggerDownload(href: string) {
@@ -81,6 +218,8 @@ export default function App() {
   const [cfg, setCfg] = useState<ServerConfig>(loadConfig);
   const api = useMemo(() => new Api(desktop ? { baseUrl: "", accessKey: "" } : cfg), [cfg]);
 
+  const [theme, toggleTheme] = useTheme();
+  const [mode, setModeState] = useState<Mode>(loadMode);
   const [link, setLink] = useState("");
   const [info, setInfo] = useState<MediaInfo | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
@@ -92,12 +231,17 @@ export default function App() {
   /** Which carousel items (1-based) are ticked for download. */
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const autoSaved = useRef<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const setMode = (m: Mode) => {
+    setModeState(m);
+    writeStorage(MODE_KEY, m);
+  };
 
   const items = info?.items ?? [];
   const canPick = items.length > 1;
   // Everything starts ticked whenever a new post loads.
   useEffect(() => setSelected(new Set((info?.items ?? []).map((i) => i.index))), [info]);
-
   const toggleItem = (index: number) =>
     setSelected((prev) => {
       const next = new Set(prev);
@@ -123,7 +267,7 @@ export default function App() {
       const url = extractUrl(raw);
       reset();
       if (!url) {
-        setError("Paste a link from TikTok, Instagram, YouTube, X, Facebook…");
+        setError("That isn't a link. Copy the post's link from the app (Share → Copy link) and paste it here.");
         return;
       }
       setLink(url);
@@ -227,263 +371,353 @@ export default function App() {
       if (url) {
         setLink(url);
         fetchInfo(url);
-      } else setError("No link found on your clipboard.");
+      } else setError("Your clipboard has no link in it. Copy the post's link first.");
     } catch {
-      setError("Clipboard access was blocked. Long-press the box and paste instead.");
+      setError("Your browser blocked the clipboard. Click in the box and paste with Ctrl+V (or long-press on a phone).");
+      inputRef.current?.focus();
     }
   }
 
-  const busy = job && (job.status === "queued" || job.status === "downloading" || job.status === "processing");
+  const busy = !!job && (job.status === "queued" || job.status === "downloading" || job.status === "processing");
+  const pick: Pick | null = canPick
+    ? { selected: [...selected].sort((a, b) => a - b), total: items.length }
+    : null;
+  const actions = info ? actionsFor(info, mode, pick) : null;
+  const activeMode = MODES.find((m) => m.id === mode)!;
+  const working = platforms();
 
   return (
-    <div className="app">
-      <header className="top">
-        <div className="brand">
-          <img src="/icon.svg" alt="" width={32} height={32} />
-          <span>Grabber</span>
-        </div>
-        <div className="top-actions">
+    <div className="page">
+      <header className="bar">
+        <a className="logo" href="/" aria-label="Grabber home">
+          <img src="/icon.svg" alt="" width={28} height={28} />
+          Grabber
+        </a>
+        <nav className="bar-actions">
           {desktop && (
-            <button className="ghost" onClick={() => desktop.openDownloads()}>
+            <button className="text-btn" onClick={() => desktop.openDownloads()}>
               Open Downloads
             </button>
           )}
-          <button className="ghost" onClick={() => setShowSettings(true)} aria-label="Settings">
-            ⚙︎ Settings
+          <button className="text-btn" onClick={() => setShowSettings(true)}>
+            Settings
           </button>
-        </div>
+          <button
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            title={theme === "dark" ? "Light theme" : "Dark theme"}
+          >
+            <ThemeIcon theme={theme} />
+          </button>
+        </nav>
       </header>
 
       <main>
-        <h1>Download anything.</h1>
-        <p className="sub">Videos, photos and carousels from TikTok, Instagram, YouTube, X, Facebook, Pinterest and 1,600+ more sites.</p>
+        <section className="hero">
+          <h1 className="display" aria-label="Grab anything.">
+            <span>Grab</span>
+            <span>anything.</span>
+          </h1>
 
-        <form
-          className="link-box"
-          onSubmit={(e) => {
-            e.preventDefault();
-            fetchInfo(link);
-          }}
-        >
-          <div className="input-wrap">
-            {platform && (
-              <span className="chip" style={{ borderColor: platform.color, color: platform.color }}>
-                {platform.name}
-              </span>
-            )}
-            <input
-              value={link}
-              onChange={(e) => setLink(e.target.value)}
-              placeholder="Paste a link to a video or post"
-              inputMode="url"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            {link && (
-              <button type="button" className="clear" onClick={() => (setLink(""), reset())} aria-label="Clear">
-                ×
-              </button>
-            )}
+          <div className="hero-side">
+            <p className="lede">
+              Save videos, sound and photo carousels from TikTok, Instagram, YouTube, X, Pinterest and 1,600 more
+              sites. Paste a link, get the file.
+            </p>
+            <ul className="perks">
+              <li>No sign-up</li>
+              <li>No watermark</li>
+              <li>No limit</li>
+            </ul>
           </div>
-          <div className="row">
-            <button type="button" className="secondary" onClick={pasteFromClipboard}>
-              Paste
-            </button>
-            <button type="submit" className="primary" disabled={loadingInfo || !link.trim()}>
-              {loadingInfo ? "Looking…" : "Get it"}
-            </button>
-          </div>
-        </form>
 
-        {platform?.note && !info && <p className="hint">{platform.name}: {platform.note}</p>}
-
-        {error && (
-          <div className="error">
-            <p>{error}</p>
-            {!info && extractUrl(link) && !loadingInfo && (
-              <button className="link-btn" onClick={() => startDownload("best")}>
-                Try downloading anyway
-              </button>
-            )}
-          </div>
-        )}
-
-        {loadingInfo && (
-          <div className="card skeleton">
-            <div className="thumb" />
-            <div className="lines">
-              <div />
-              <div />
+          <div className="tool" aria-busy={loadingInfo || busy}>
+            <div className="tabs" role="tablist" aria-label="What to save">
+              {MODES.map((m) => (
+                <button
+                  key={m.id}
+                  role="tab"
+                  aria-selected={mode === m.id}
+                  className={mode === m.id ? "tab on" : "tab"}
+                  onClick={() => setMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-          </div>
-        )}
+            <p className="tool-hint">{activeMode.hint}.</p>
 
-        {info && (
-          <section className="card">
-            <div className="media">
-              {info.thumbnail ? (
-                <img className="thumb" src={info.thumbnail} alt="" referrerPolicy="no-referrer" />
-              ) : (
-                <div className="thumb placeholder">▶</div>
+            <form
+              className="field"
+              onSubmit={(e) => {
+                e.preventDefault();
+                fetchInfo(link);
+              }}
+            >
+              <label className="sr-only" htmlFor="link">
+                Link to a post
+              </label>
+              {platform && (
+                <span className="site-tag" style={{ ["--site" as string]: platform.color }}>
+                  {platform.name}
+                </span>
               )}
-              <div className="meta">
-                <h2 title={info.title}>{info.title}</h2>
-                <p>{describe(info)}</p>
+              <input
+                id="link"
+                ref={inputRef}
+                value={link}
+                onChange={(e) => setLink(e.target.value)}
+                placeholder="Paste a link to a post"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {link ? (
+                <button type="button" className="field-btn" onClick={() => (setLink(""), reset())}>
+                  Clear
+                </button>
+              ) : (
+                <button type="button" className="field-btn" onClick={pasteFromClipboard}>
+                  Paste
+                </button>
+              )}
+            </form>
+            <button
+              className={info || job ? "go quiet" : "go"}
+              onClick={() => fetchInfo(link)}
+              disabled={loadingInfo || !link.trim()}
+            >
+              {loadingInfo ? "Reading the post…" : "Get it"}
+            </button>
+
+            {platform?.note && !info && !error && <p className="tool-note">{platform.name}: {platform.note}.</p>}
+
+            {error && (
+              <div className="alert" role="alert">
+                <p>{error}</p>
+                {!info && extractUrl(link) && !loadingInfo && !busy && (
+                  <button className="text-btn dark" onClick={() => startDownload(mode === "photos" ? "gallery" : mode === "audio" ? "audio" : "best")}>
+                    Try downloading anyway
+                  </button>
+                )}
               </div>
-            </div>
-            {canPick && (
-              <div className="picker">
-                <div className="picker-head">
-                  <span>
-                    {selected.size} of {items.length} selected · tap to choose
-                  </span>
-                  {selected.size === items.length ? (
-                    <button type="button" className="link-btn" onClick={() => setSelected(new Set())}>
-                      Select none
-                    </button>
-                  ) : (
-                    <button type="button" className="link-btn" onClick={() => setSelected(new Set(items.map((i) => i.index)))}>
-                      Select all
-                    </button>
-                  )}
+            )}
+
+            {loadingInfo && (
+              <div className="post loading" aria-hidden>
+                <div className="thumb" />
+                <div className="lines">
+                  <i />
+                  <i />
                 </div>
-                <div className="previews pick">
-                  {items.map((it) => {
-                    const on = selected.has(it.index);
-                    return (
+              </div>
+            )}
+
+            {info && actions && (
+              <div className="post">
+                <div className="post-head">
+                  {info.thumbnail ? (
+                    <img className="thumb" src={info.thumbnail} alt="" referrerPolicy="no-referrer" />
+                  ) : (
+                    <div className="thumb empty" />
+                  )}
+                  <div className="post-meta">
+                    <h2 title={info.title}>{info.title}</h2>
+                    <ul className="facts">
+                      {facts(info).map((f) => (
+                        <li key={f}>{f}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+
+                {canPick && (
+                  <div className="picker">
+                    <div className="picker-head">
+                      <span>
+                        {selected.size} of {items.length} selected. Tap a tile to leave it out.
+                      </span>
                       <button
                         type="button"
-                        key={it.index}
-                        className={`tile${on ? " on" : ""}`}
-                        onClick={() => toggleItem(it.index)}
-                        aria-pressed={on}
-                        aria-label={`${it.type === "video" ? "Video" : "Photo"} ${it.index}`}
+                        className="text-btn dark"
+                        onClick={() =>
+                          setSelected(selected.size === items.length ? new Set() : new Set(items.map((i) => i.index)))
+                        }
                       >
-                        {it.thumb ? (
-                          <img src={it.thumb} alt="" loading="lazy" referrerPolicy="no-referrer" />
-                        ) : (
-                          <span className="ph">{it.type === "video" ? "▶" : "🖼"}</span>
-                        )}
-                        {it.type === "video" && it.thumb && <span className="badge">▶</span>}
-                        <span className="num">{it.index}</span>
-                        <span className="check">{on ? "✓" : ""}</span>
+                        {selected.size === items.length ? "Select none" : "Select all"}
                       </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-            {!canPick && info.previews.length > 1 && (
-              <div className="previews">
-                {info.previews.map((src, i) => (
-                  <img key={src + i} src={src} alt="" loading="lazy" referrerPolicy="no-referrer" />
-                ))}
-                {info.imageCount > info.previews.length && <span>+{info.imageCount - info.previews.length}</span>}
-              </div>
-            )}
-            <div className="qualities">
-              {info.kind === "gallery" ? (
-                canPick ? (
-                  <>
-                    <button
-                      className="primary"
-                      disabled={!!busy || selected.size === 0}
-                      onClick={() => startDownload("gallery", selected.size === items.length ? undefined : [...selected])}
-                    >
-                      {selected.size === 0
-                        ? "Pick at least one"
-                        : selected.size === items.length
-                          ? `Download all ${items.length} (ZIP)`
-                          : `Download ${selected.size} selected${selected.size > 1 ? " (ZIP)" : ""}`}
-                    </button>
-                    {selected.size !== items.length && (
-                      <button className="secondary" disabled={!!busy} onClick={() => startDownload("gallery")}>
-                        All {items.length}
-                      </button>
-                    )}
-                  </>
-                ) : (
-                  <button className="primary" disabled={!!busy} onClick={() => startDownload("gallery")}>
-                    {info.count > 1 ? `Download all ${info.count} (ZIP)` : "Download"}
-                  </button>
-                )
-              ) : (
-                <>
-                  {qualityOptions(info.heights).map((q) => (
-                    <button key={q} className={q === "best" ? "primary" : "secondary"} disabled={!!busy} onClick={() => startDownload(q)}>
-                      {QUALITY_LABELS[q]}
-                    </button>
-                  ))}
-                  {info.galleryCount != null && (
-                    <button className="secondary wide" disabled={!!busy} onClick={() => startDownload("gallery")}>
-                      All photos &amp; videos ({info.galleryCount})
-                    </button>
-                  )}
-                  {canPick && selected.size > 0 && selected.size < items.length && (
-                    <button className="primary wide" disabled={!!busy} onClick={() => startDownload("gallery", [...selected])}>
-                      Download {selected.size} selected
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          </section>
-        )}
+                    </div>
+                    <div className="tiles">
+                      {items.map((it) => {
+                        const on = selected.has(it.index);
+                        const kind = it.type === "video" ? "Video" : "Photo";
+                        return (
+                          <button
+                            type="button"
+                            key={it.index}
+                            className={on ? "tile on" : "tile"}
+                            onClick={() => toggleItem(it.index)}
+                            aria-pressed={on}
+                            aria-label={`${kind} ${it.index}`}
+                          >
+                            {it.thumb ? (
+                              <img src={it.thumb} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                            ) : (
+                              <span className="tile-ph">{kind}</span>
+                            )}
+                            {it.type === "video" && it.thumb && <span className="tile-badge">Video</span>}
+                            <span className="tile-num">{it.index}</span>
+                            <span className="tile-check" aria-hidden />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
-        {job && (
-          <section className={`card job ${job.status}`}>
-            <div className="job-head">
-              <strong>{job.title ?? info?.title ?? "Download"}</strong>
-              <span>{job.status === "error" ? "Failed" : job.stage}</span>
-            </div>
-            {busy && (
-              <div className="bar">
-                <div
-                  className={job.progress == null ? "indeterminate" : ""}
-                  style={job.progress == null ? undefined : { width: `${job.progress}%` }}
-                />
+                {!canPick && info.previews.length > 1 && (
+                  <div className="previews">
+                    {info.previews.map((src, i) => (
+                      <img key={src + i} src={src} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                    ))}
+                    {info.imageCount > info.previews.length && (
+                      <span>+{info.imageCount - info.previews.length}</span>
+                    )}
+                  </div>
+                )}
+
+                {actions.note && <p className="tool-note">{actions.note}</p>}
+                {actions.main && !job && (
+                  <button
+                    className="go"
+                    disabled={busy || actions.main.disabled}
+                    onClick={() => startDownload(actions.main!.quality, actions.main!.picked)}
+                  >
+                    {actions.main.label}
+                  </button>
+                )}
+                {actions.more.length > 0 && (
+                  <div className="chips" aria-label="Other formats">
+                    {actions.more.map((a) => (
+                      <button
+                        key={a.label}
+                        className="chip"
+                        disabled={busy || a.disabled}
+                        onClick={() => startDownload(a.quality, a.picked)}
+                      >
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
-            {busy && (
-              <button className="link-btn" onClick={() => (api.cancel(job.id).catch(() => {}), setJob(null))}>
-                Cancel
-              </button>
+
+            {job && (
+              <div className={`job ${job.status}`} aria-live="polite">
+                <div className="job-head">
+                  <strong>{job.title ?? info?.title ?? "Your download"}</strong>
+                  <span>{job.status === "error" ? "Failed" : job.stage}</span>
+                </div>
+                {busy && (
+                  <div className="meter">
+                    <div
+                      className={job.progress == null ? "sweep" : ""}
+                      style={job.progress == null ? undefined : { width: `${job.progress}%` }}
+                    />
+                  </div>
+                )}
+                {busy && (
+                  <button className="text-btn dark" onClick={() => (api.cancel(job.id).catch(() => {}), setJob(null))}>
+                    Cancel
+                  </button>
+                )}
+                {job.status === "error" && <p className="job-error">{job.error}</p>}
+                {job.status === "ready" && job.files.length > 1 && (
+                  <a className="go as-link" href={api.zipUrl(job.id)} download>
+                    Download all {job.files.length} as ZIP
+                  </a>
+                )}
+                {job.status === "ready" && (
+                  <ul className="files">
+                    {job.files.map((f) => (
+                      <li key={f.index}>
+                        <span className="file-name">{f.name}</span>
+                        <span className="file-size">{formatBytes(f.size)}</span>
+                        <a className="chip" href={api.fileUrl(job.id, f.index)} download>
+                          Save
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {savedNote && <p className="saved">{savedNote}</p>}
+                {job.status === "ready" && !desktop && (
+                  <p className="tool-note">
+                    Nothing saved? Use the Save button. On iPhone, open the file, then Share and Save.
+                  </p>
+                )}
+              </div>
             )}
-            {job.status === "error" && <p className="error-text">{job.error}</p>}
-            {job.status === "ready" && job.files.length > 1 && (
-              <a className="primary zip" href={api.zipUrl(job.id)} download>
-                Download all {job.files.length} as ZIP
-              </a>
-            )}
-            {job.status === "ready" && (
-              <ul className="files">
-                {job.files.map((f) => (
-                  <li key={f.index}>
-                    <span>
-                      {f.name} <small>{formatBytes(f.size)}</small>
-                    </span>
-                    <a className="secondary small" href={api.fileUrl(job.id, f.index)} download>
-                      {job.files.length > 1 ? "Save" : "Save again"}
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {savedNote && <p className="hint ok">{savedNote}</p>}
-            {job.status === "ready" && !desktop && (
-              <p className="hint">
-                If nothing saved, tap the button again. On iPhone, open the file and use Share → Save.
-              </p>
-            )}
+          </div>
+
+          <section className="steps" aria-labelledby="steps-title">
+            <h2 id="steps-title">Three steps, no account.</h2>
+            <ol>
+              <li>
+                <h3>Copy the link</h3>
+                <p>In the app, tap Share on the post and choose Copy link.</p>
+              </li>
+              <li>
+                <h3>Paste it here</h3>
+                <p>Pick Video, Audio or Photos, then press Get it.</p>
+              </li>
+              <li>
+                <h3>It's saved</h3>
+                <p>The file lands in your downloads. Carousels arrive as one ZIP.</p>
+              </li>
+            </ol>
+            <p className="steps-tip">
+              On Android, install this page (browser menu, then Install app) and Grabber shows up in every app's Share
+              menu.
+            </p>
           </section>
-        )}
+        </section>
+
+        <section className="bands" aria-label="Sites you can download from">
+          <div className="band band-a" aria-hidden>
+            <div className="band-track">
+              {[0, 1].map((k) => (
+                <span key={k}>
+                  {working.map((p) => (
+                    <b key={p.name}>{p.name}</b>
+                  ))}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="band band-b" aria-hidden>
+            <div className="band-track reverse">
+              {[0, 1].map((k) => (
+                <span key={k}>
+                  {[...working].reverse().map((p) => (
+                    <b key={p.name}>{p.name}</b>
+                  ))}
+                </span>
+              ))}
+            </div>
+          </div>
+          <p className="sr-only">Works with {working.map((p) => p.name).join(", ")}, and 1,600 more sites.</p>
+        </section>
+
 
         {history.length > 0 && (
-          <section className="history">
-            <div className="section-head">
-              <h3>Recent</h3>
-              <button className="link-btn" onClick={() => (setHistory([]), storeHistory([]))}>
-                Clear
+          <section className="recent">
+            <div className="recent-head">
+              <h2>Recent</h2>
+              <button className="text-btn" onClick={() => (setHistory([]), storeHistory([]))}>
+                Clear list
               </button>
             </div>
             <ul>
@@ -496,28 +730,22 @@ export default function App() {
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }}
                   >
-                    <span className="h-title">{h.title}</span>
-                    <span className="h-site">{h.site}</span>
+                    <span className="recent-title">{h.title}</span>
+                    <span className="recent-site">{h.site}</span>
                   </button>
                 </li>
               ))}
             </ul>
           </section>
         )}
-
-        <section className="platforms">
-          <h3>Works with</h3>
-          <div className="chips">
-            {PLATFORMS.filter((p) => !p.unsupported).map((p) => (
-              <span key={p.name} className="chip" title={p.note} style={{ borderColor: p.color + "66" }}>
-                <i style={{ background: p.color }} />
-                {p.name}
-              </span>
-            ))}
-            <span className="chip more">+ 1,600 more</span>
-          </div>
-        </section>
       </main>
+
+      <footer className="foot">
+        <p>For saving things to watch offline. Please don't re-upload other people's work.</p>
+        <p className="wordmark" aria-hidden>
+          Grabber
+        </p>
+      </footer>
 
       {showSettings && (
         <Settings
@@ -536,6 +764,10 @@ export default function App() {
   );
 }
 
+function platforms() {
+  return PLATFORMS.filter((p) => !p.unsupported);
+}
+
 function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig): void; onClose(): void }) {
   const [baseUrl, setBaseUrl] = useState(props.cfg.baseUrl);
   const [accessKey, setAccessKey] = useState(props.cfg.accessKey);
@@ -544,13 +776,19 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
 
   const draftApi = () => (desktop ? props.api : new Api({ baseUrl: baseUrl.trim(), accessKey: accessKey.trim() }));
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && props.onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props]);
+
   async function test() {
     setWorking(true);
-    setStatus("Testing…");
+    setStatus("Testing the connection…");
     try {
       const h = await draftApi().health();
       setStatus(
-        `Connected ✓  yt-dlp ${h.ytdlp} · gallery-dl ${h.galleryDl ?? "missing"}${h.needsKey ? " · key required" : ""}`,
+        `Connected. yt-dlp ${h.ytdlp}, gallery-dl ${h.galleryDl ?? "missing"}${h.needsKey ? ", access key required" : ""}.`,
       );
     } catch (e) {
       setStatus(e instanceof Error ? e.message : String(e));
@@ -561,10 +799,10 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
 
   async function updateEngine() {
     setWorking(true);
-    setStatus("Updating yt-dlp… this can take a minute.");
+    setStatus("Updating the downloaders. This can take a minute.");
     try {
       const r = await draftApi().update();
-      setStatus(`${r.message} (now ${r.version})`);
+      setStatus(`${r.message} (yt-dlp is now ${r.version})`);
     } catch (e) {
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {
@@ -573,9 +811,9 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
   }
 
   return (
-    <div className="sheet-backdrop" onClick={props.onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Settings">
-        <h2>Settings</h2>
+    <div className="modal-backdrop" onClick={props.onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <h2 id="settings-title">Settings</h2>
         {!desktop && (
           <>
             <label>
@@ -583,9 +821,10 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
               <input
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="Empty = this website's own server"
+                placeholder="Leave empty to use the built-in server"
                 inputMode="url"
                 spellCheck={false}
+                autoFocus
               />
             </label>
             <label>
@@ -593,30 +832,34 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
               <input
                 value={accessKey}
                 onChange={(e) => setAccessKey(e.target.value)}
-                placeholder="Only if your server has ACCESS_KEY set"
+                placeholder="Only if your server has one"
                 type="password"
               />
             </label>
           </>
         )}
-        {desktop && <p className="hint">The desktop app runs its own downloader on this computer. No server needed.</p>}
-        {status && <p className="hint">{status}</p>}
-        <div className="row wrap">
-          <button className="secondary" onClick={test} disabled={working}>
+        {desktop && <p className="tool-note">The desktop app runs its own downloader on this computer. No server needed.</p>}
+        {status && (
+          <p className="modal-status" role="status">
+            {status}
+          </p>
+        )}
+        <div className="modal-row">
+          <button className="chip" onClick={test} disabled={working}>
             Test connection
           </button>
-          <button className="secondary" onClick={updateEngine} disabled={working}>
-            Update yt-dlp
+          <button className="chip" onClick={updateEngine} disabled={working}>
+            Update downloaders
           </button>
         </div>
-        <p className="hint">If downloads from a site suddenly stop working, tap "Update yt-dlp".</p>
-        <div className="row end">
-          <button className="ghost" onClick={props.onClose}>
+        <p className="tool-note">If a site suddenly stops working, update the downloaders.</p>
+        <div className="modal-row end">
+          <button className="text-btn dark" onClick={props.onClose}>
             Cancel
           </button>
           {!desktop && (
-            <button className="primary" onClick={() => props.onSave({ baseUrl: baseUrl.trim(), accessKey: accessKey.trim() })}>
-              Save
+            <button className="go small" onClick={() => props.onSave({ baseUrl: baseUrl.trim(), accessKey: accessKey.trim() })}>
+              Save settings
             </button>
           )}
         </div>
