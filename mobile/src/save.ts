@@ -38,7 +38,8 @@ export async function downloadAndSave(
   });
 
   const isAudio = /\.(mp3|m4a|opus|ogg|wav|aac|flac)$/i.test(name);
-  const perm = await requestPermissionsAsync(true, isAudio ? ["audio"] : ["video"]);
+  const isImage = /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp)$/i.test(name);
+  const perm = await requestPermissionsAsync(true, isAudio ? ["audio"] : isImage ? ["photo"] : ["video"]);
 
   if (perm.granted && !(isAudio && Platform.OS === "ios")) {
     try {

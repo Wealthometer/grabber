@@ -14,12 +14,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const env = process.env;
 
 function main() {
-  // Load server/.env if present. Variables already set in the environment win.
-  const envFile = join(root, ".env");
-  if (existsSync(envFile)) process.loadEnvFile(envFile);
-
   const engine = new Engine({
     ytDlpPath: findYtDlp(join(root, "bin")),
+    galleryDlCandidates: [join(root, "bin", process.platform === "win32" ? "gallery-dl.exe" : "gallery-dl")],
+    maxGalleryItems: Number(env.MAX_GALLERY_ITEMS ?? 100),
     ffmpegPath: findFfmpeg(),
     workDir: env.WORK_DIR ?? join(tmpdir(), "grabber-jobs"),
     cookiesFile: env.COOKIES_FILE ?? null,
@@ -43,6 +41,9 @@ function main() {
     console.log(`Grabber server running on http://localhost:${port}`);
     console.log(`yt-dlp: ${engine.opts.ytDlpPath}`);
     console.log(`ffmpeg: ${engine.opts.ffmpegPath ?? "(from PATH)"}`);
+    engine.galleryVersion().then((v) =>
+      console.log(v ? `gallery-dl: ${v} (photo downloads on)` : 'gallery-dl: not found, photo downloads off (run "npm run setup")'),
+    );
     if (!env.ACCESS_KEY) console.log("No ACCESS_KEY set: anyone who can reach this server can use it.");
     if (env.AUTO_UPDATE_YTDLP === "true") {
       engine

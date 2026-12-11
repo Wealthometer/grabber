@@ -1,10 +1,10 @@
 # Grabber
 
-Download videos from TikTok, Instagram, YouTube, X/Twitter, Facebook, Pinterest, LinkedIn, Snapchat Spotlight, Reddit and 1,600+ other sites, on every device:
+Download videos, **photos and whole carousels** from TikTok, Instagram, YouTube, X/Twitter, Facebook, Pinterest, LinkedIn, Snapchat Spotlight, Reddit and 1,600+ other sites, on every device:
 
 | Folder | What it is | Built with |
 |---|---|---|
-| `server/` | The downloader API. Does the real work with **yt-dlp** + **ffmpeg** | Node, Express, TypeScript |
+| `server/` | The downloader API. **yt-dlp** + **ffmpeg** for video/audio, **gallery-dl** for photos | Node, Express, TypeScript |
 | `web/` | Website you can install on your phone (PWA), appears in Android's **Share** menu | React, Vite |
 | `desktop/` | Desktop app for Windows / Mac / Linux. Runs everything locally, no server needed | Electron |
 | `mobile/` | Android app (APK). Share a link from any app → saved to your gallery | React Native (Expo) |
@@ -23,7 +23,7 @@ You need **Node.js 20 or newer** (`node -v`). Every command below is run from th
 ```bash
 cd server
 npm install
-npm run setup        # downloads the yt-dlp program into server/bin
+npm run setup        # installs yt-dlp (videos) and gallery-dl (photos)
 
 cd ../web
 npm install
@@ -46,6 +46,15 @@ Open http://localhost:3000, paste a link, and download. The server serves the we
   It prints an `https://something.trycloudflare.com` address. Open that on your phone and choose **Add to Home screen / Install app**. The address changes each time you run the command. A free Cloudflare account gives you a permanent one.
 
 > When the server can be reached from the internet, set a password: start it with `ACCESS_KEY=pick-a-long-secret npm start` (on Windows PowerShell: `$env:ACCESS_KEY="pick-a-long-secret"; npm start`) and type the same key in the apps' Settings.
+
+### How photos work
+
+- Paste any post link. If it has no video, the app automatically looks for photos instead.
+- **Several files** (a carousel or a multi-photo tweet) → on the website and desktop app they come as **one ZIP**. Each file also has its own **Save** button. On the Android app each photo goes straight into the gallery (album "Grabber"), because phones don't open ZIPs nicely.
+- **Mixed posts** (photos + videos) show an extra **All photos & videos** button.
+- **Pick what you want**: a carousel shows every photo/video as a tile, all ticked. Tap tiles to untick the ones you don't want, then **Download N selected**, or **All** for everything. Only the picked files are downloaded.
+- **YouTube posts** (`youtube.com/post/...`, single or multi-image) are read directly by the server, since yt-dlp and gallery-dl don't handle them.
+- Photos need **gallery-dl**. `npm run setup` installs it: a standalone program on Windows/Linux, or through Python's pip on macOS. If it can't, install Python and run `pip install -U gallery-dl`. Videos keep working without it. The server log says `gallery-dl: ... (photo downloads on)` when it's found.
 
 ---
 
@@ -155,8 +164,9 @@ Private accounts, some Instagram/Facebook/LinkedIn posts and age-restricted vide
 | `MAX_FILESIZE` | *(none)* | e.g. `300M` to skip huge files |
 | `FILE_TTL_MINUTES` | `30` | Finished files are deleted from the server after this |
 | `JOB_TIMEOUT_MINUTES` | `30` | Stop downloads that take longer |
-| `AUTO_UPDATE_YTDLP` | `false` (`true` in Docker) | Update yt-dlp each time the server starts |
-| `YTDLP_PATH` / `FFMPEG_PATH` | auto | Use your own binaries |
+| `AUTO_UPDATE_YTDLP` | `false` (`true` in Docker) | Update yt-dlp + gallery-dl each time the server starts |
+| `MAX_GALLERY_ITEMS` | `100` | Most photos taken from one link (stops a whole profile from downloading) |
+| `YTDLP_PATH` / `FFMPEG_PATH` / `GALLERYDL_PATH` | auto | Use your own binaries |
 | `STATIC_DIR` | `server/public` or `web/dist` | Website folder to serve |
 | `ALLOW_PRIVATE_URLS` | `false` | Allow links to local network addresses |
 
@@ -166,7 +176,8 @@ Private accounts, some Instagram/Facebook/LinkedIn posts and age-restricted vide
 
 - ✅ Anything yt-dlp supports: 1,600+ sites. See the full list at `GET /api/sites` or [here](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).
 - ✅ Posts with several videos (X, Instagram carousels): every video is downloaded.
-- ❌ **Image-only posts** (photo pins, photo carousels). This is a video downloader.
+- ✅ **Photo posts and carousels** (Pinterest pins, Instagram/X/Reddit/Tumblr/Bluesky photos and 300+ more sites [gallery-dl supports](https://github.com/mikf/gallery-dl/blob/master/docs/supportedsites.md)), as a ZIP when there are several.
+- ⚠️ Instagram and Facebook photos often need a cookies file (section 5), even for public posts.
 - ❌ **Threads**: yt-dlp doesn't support it yet.
 - ❌ Paid streaming services with DRM (Netflix, Disney+, Spotify, …).
 - ⚠️ Snapchat: only public **Spotlight** videos.
@@ -183,11 +194,12 @@ All endpoints are under `/api` and need the `X-Access-Key` header (or `?key=`) w
 
 | Method & path | Body | Returns |
 |---|---|---|
-| `GET /api/health` | | `{ ok, ytdlp, needsKey }` (no key needed) |
+| `GET /api/health` | | `{ ok, ytdlp, galleryDl, needsKey }` (no key needed) |
 | `POST /api/info` | `{ url }` | title, thumbnail, duration, site, available heights |
-| `POST /api/jobs` | `{ url, quality }` (`best`, `1080`, `720`, `480`, `360`, `audio`) | a job |
+| `POST /api/jobs` | `{ url, quality, title?, items? }` (`best`, `1080`, `720`, `480`, `360`, `audio`, `gallery`; `items` = 1-based positions from `/api/info`'s `items`, gallery only, omit for all) | a job |
 | `GET /api/jobs/:id` | | job with `status`, `progress`, `stage`, `files` |
 | `GET /api/jobs/:id/files/:index` | | the file (as a download) |
+| `GET /api/jobs/:id/zip` | | every file of the job in one ZIP |
 | `DELETE /api/jobs/:id` | | cancels and deletes |
 | `POST /api/update` | | updates yt-dlp |
 | `GET /api/sites` | | every supported site |
@@ -207,5 +219,6 @@ curl -X POST localhost:3000/api/jobs -H "Content-Type: application/json" \
 | "Can't reach the server" on the phone | Same Wi-Fi? Correct IP + `:3000`? Windows Firewall may block port 3000. Allow Node.js when Windows asks, or use the Cloudflare tunnel |
 | Website won't install on the phone / no "Grabber" in the Share menu | It must be opened over **HTTPS** (Render, Vercel or Cloudflare tunnel) in Chrome, then installed |
 | "Sign in to confirm you're not a bot" | YouTube is blocking that server. Use your own PC as the server or add cookies |
-| A site stopped working | Settings → **Update yt-dlp** |
+| A site stopped working | Settings → **Update yt-dlp** (updates gallery-dl too) |
+| "No video was found… Photo downloads need gallery-dl" | Run `npm run setup` in `server/`, or `pip install -U gallery-dl` |
 | Video has no sound / won't play on the phone | Pick 1080p or 720p instead of Best |

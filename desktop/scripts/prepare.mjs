@@ -29,4 +29,9 @@ const exe = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
 if (!existsSync(join(desktop, "bin", exe))) {
   run(`node "${join(root, "server", "scripts", "get-yt-dlp.mjs")}" "${join(desktop, "bin")}"`, desktop);
 }
+const gdl = process.platform === "win32" ? "gallery-dl.exe" : "gallery-dl";
+if (!existsSync(join(desktop, "bin", gdl))) {
+  // Windows/Linux get a standalone copy in desktop/bin; macOS installs it with pip.
+  run(`node "${join(root, "server", "scripts", "get-gallery-dl.mjs")}" "${join(desktop, "bin")}"`, desktop);
+}
 console.log("\nDesktop app prepared.");

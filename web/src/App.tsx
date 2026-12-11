@@ -44,6 +44,20 @@ function storeHistory(items: HistoryItem[]) {
   }
 }
 
+function describe(info: MediaInfo): string {
+  const parts: string[] = [info.site];
+  if (info.uploader) parts.push(info.uploader);
+  if (info.kind === "gallery") {
+    const videos = info.count - info.imageCount;
+    if (info.imageCount) parts.push(`${info.imageCount} photo${info.imageCount > 1 ? "s" : ""}`);
+    if (videos > 0) parts.push(`${videos} video${videos > 1 ? "s" : ""}`);
+  } else {
+    if (info.duration) parts.push(formatDuration(info.duration));
+    if (info.count > 1) parts.push(`${info.count} videos`);
+  }
+  return parts.join(" · ");
+}
+
 function triggerDownload(href: string) {
   const a = document.createElement("a");
   a.href = href;
@@ -75,7 +89,22 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
   const [savedNote, setSavedNote] = useState<string | null>(null);
+  /** Which carousel items (1-based) are ticked for download. */
+  const [selected, setSelected] = useState<Set<number>>(new Set());
   const autoSaved = useRef<string | null>(null);
+
+  const items = info?.items ?? [];
+  const canPick = items.length > 1;
+  // Everything starts ticked whenever a new post loads.
+  useEffect(() => setSelected(new Set((info?.items ?? []).map((i) => i.index))), [info]);
+
+  const toggleItem = (index: number) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
 
   const platform = useMemo(() => {
     const u = extractUrl(link);
@@ -120,13 +149,14 @@ export default function App() {
     }
   }
 
-  async function startDownload(quality: Quality) {
+  /** picked: 1-based item positions to download (gallery only); omit for everything. */
+  async function startDownload(quality: Quality, picked?: number[]) {
     const url = extractUrl(link);
     if (!url) return;
     setError(null);
     setSavedNote(null);
     try {
-      const created = await api.createJob(url, quality);
+      const created = await api.createJob(url, quality, info?.title, picked?.length ? picked : undefined);
       setJob(created);
       const item: HistoryItem = {
         url,
@@ -168,7 +198,9 @@ export default function App() {
   useEffect(() => {
     if (job?.status !== "ready" || autoSaved.current === job.id) return;
     autoSaved.current = job.id;
-    job.files.forEach((f, i) => setTimeout(() => triggerDownload(api.fileUrl(job.id, f.index)), i * 900));
+    // Several files (e.g. a photo carousel) come as one ZIP.
+    if (job.files.length > 1) triggerDownload(api.zipUrl(job.id));
+    else if (job.files[0]) triggerDownload(api.fileUrl(job.id, job.files[0].index));
   }, [job, api]);
 
   // Desktop: show where files were saved.
@@ -223,8 +255,8 @@ export default function App() {
       </header>
 
       <main>
-        <h1>Download any video.</h1>
-        <p className="sub">TikTok, Instagram, YouTube, X, Facebook, Pinterest, LinkedIn and 1,600+ more sites.</p>
+        <h1>Download anything.</h1>
+        <p className="sub">Videos, photos and carousels from TikTok, Instagram, YouTube, X, Facebook, Pinterest and 1,600+ more sites.</p>
 
         <form
           className="link-box"
@@ -242,7 +274,7 @@ export default function App() {
             <input
               value={link}
               onChange={(e) => setLink(e.target.value)}
-              placeholder="Paste a video link here"
+              placeholder="Paste a link to a video or post"
               inputMode="url"
               autoComplete="off"
               spellCheck={false}
@@ -258,7 +290,7 @@ export default function App() {
               Paste
             </button>
             <button type="submit" className="primary" disabled={loadingInfo || !link.trim()}>
-              {loadingInfo ? "Looking…" : "Get video"}
+              {loadingInfo ? "Looking…" : "Get it"}
             </button>
           </div>
         </form>
@@ -296,19 +328,104 @@ export default function App() {
               )}
               <div className="meta">
                 <h2 title={info.title}>{info.title}</h2>
-                <p>
-                  {[info.site, info.uploader, formatDuration(info.duration), info.count > 1 ? `${info.count} videos` : ""]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
+                <p>{describe(info)}</p>
               </div>
             </div>
+            {canPick && (
+              <div className="picker">
+                <div className="picker-head">
+                  <span>
+                    {selected.size} of {items.length} selected · tap to choose
+                  </span>
+                  {selected.size === items.length ? (
+                    <button type="button" className="link-btn" onClick={() => setSelected(new Set())}>
+                      Select none
+                    </button>
+                  ) : (
+                    <button type="button" className="link-btn" onClick={() => setSelected(new Set(items.map((i) => i.index)))}>
+                      Select all
+                    </button>
+                  )}
+                </div>
+                <div className="previews pick">
+                  {items.map((it) => {
+                    const on = selected.has(it.index);
+                    return (
+                      <button
+                        type="button"
+                        key={it.index}
+                        className={`tile${on ? " on" : ""}`}
+                        onClick={() => toggleItem(it.index)}
+                        aria-pressed={on}
+                        aria-label={`${it.type === "video" ? "Video" : "Photo"} ${it.index}`}
+                      >
+                        {it.thumb ? (
+                          <img src={it.thumb} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                        ) : (
+                          <span className="ph">{it.type === "video" ? "▶" : "🖼"}</span>
+                        )}
+                        {it.type === "video" && it.thumb && <span className="badge">▶</span>}
+                        <span className="num">{it.index}</span>
+                        <span className="check">{on ? "✓" : ""}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {!canPick && info.previews.length > 1 && (
+              <div className="previews">
+                {info.previews.map((src, i) => (
+                  <img key={src + i} src={src} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                ))}
+                {info.imageCount > info.previews.length && <span>+{info.imageCount - info.previews.length}</span>}
+              </div>
+            )}
             <div className="qualities">
-              {qualityOptions(info.heights).map((q) => (
-                <button key={q} className={q === "best" ? "primary" : "secondary"} disabled={!!busy} onClick={() => startDownload(q)}>
-                  {QUALITY_LABELS[q]}
-                </button>
-              ))}
+              {info.kind === "gallery" ? (
+                canPick ? (
+                  <>
+                    <button
+                      className="primary"
+                      disabled={!!busy || selected.size === 0}
+                      onClick={() => startDownload("gallery", selected.size === items.length ? undefined : [...selected])}
+                    >
+                      {selected.size === 0
+                        ? "Pick at least one"
+                        : selected.size === items.length
+                          ? `Download all ${items.length} (ZIP)`
+                          : `Download ${selected.size} selected${selected.size > 1 ? " (ZIP)" : ""}`}
+                    </button>
+                    {selected.size !== items.length && (
+                      <button className="secondary" disabled={!!busy} onClick={() => startDownload("gallery")}>
+                        All {items.length}
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button className="primary" disabled={!!busy} onClick={() => startDownload("gallery")}>
+                    {info.count > 1 ? `Download all ${info.count} (ZIP)` : "Download"}
+                  </button>
+                )
+              ) : (
+                <>
+                  {qualityOptions(info.heights).map((q) => (
+                    <button key={q} className={q === "best" ? "primary" : "secondary"} disabled={!!busy} onClick={() => startDownload(q)}>
+                      {QUALITY_LABELS[q]}
+                    </button>
+                  ))}
+                  {info.galleryCount != null && (
+                    <button className="secondary wide" disabled={!!busy} onClick={() => startDownload("gallery")}>
+                      All photos &amp; videos ({info.galleryCount})
+                    </button>
+                  )}
+                  {canPick && selected.size > 0 && selected.size < items.length && (
+                    <button className="primary wide" disabled={!!busy} onClick={() => startDownload("gallery", [...selected])}>
+                      Download {selected.size} selected
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </section>
         )}
@@ -333,6 +450,11 @@ export default function App() {
               </button>
             )}
             {job.status === "error" && <p className="error-text">{job.error}</p>}
+            {job.status === "ready" && job.files.length > 1 && (
+              <a className="primary zip" href={api.zipUrl(job.id)} download>
+                Download all {job.files.length} as ZIP
+              </a>
+            )}
             {job.status === "ready" && (
               <ul className="files">
                 {job.files.map((f) => (
@@ -341,7 +463,7 @@ export default function App() {
                       {f.name} <small>{formatBytes(f.size)}</small>
                     </span>
                     <a className="secondary small" href={api.fileUrl(job.id, f.index)} download>
-                      Save again
+                      {job.files.length > 1 ? "Save" : "Save again"}
                     </a>
                   </li>
                 ))}
@@ -349,7 +471,9 @@ export default function App() {
             )}
             {savedNote && <p className="hint ok">{savedNote}</p>}
             {job.status === "ready" && !desktop && (
-              <p className="hint">If nothing saved, tap "Save again". On iPhone, open the file and use Share → Save Video.</p>
+              <p className="hint">
+                If nothing saved, tap the button again. On iPhone, open the file and use Share → Save.
+              </p>
             )}
           </section>
         )}
@@ -425,7 +549,9 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
     setStatus("Testing…");
     try {
       const h = await draftApi().health();
-      setStatus(`Connected ✓  yt-dlp ${h.ytdlp}${h.needsKey ? " · key required" : ""}`);
+      setStatus(
+        `Connected ✓  yt-dlp ${h.ytdlp} · gallery-dl ${h.galleryDl ?? "missing"}${h.needsKey ? " · key required" : ""}`,
+      );
     } catch (e) {
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {

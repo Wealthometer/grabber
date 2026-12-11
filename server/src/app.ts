@@ -1,5 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
+import { ZipFile } from "yazl";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Engine, UserError, QUALITIES, type Job } from "./engine.js";
@@ -19,6 +20,7 @@ function publicJob(job: Job) {
     id: job.id,
     url: job.url,
     quality: job.quality,
+    items: job.items,
     status: job.status,
     progress: job.progress,
     stage: job.stage,
@@ -28,6 +30,16 @@ function publicJob(job: Job) {
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
   };
+}
+
+function zipName(title: string | null): string {
+  const clean = (title ?? "")
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60)
+    .trim();
+  return clean || "grabber-download";
 }
 
 export function createApp(engine: Engine, options: AppOptions = {}) {
@@ -54,7 +66,8 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
     } catch {
       /* reported as missing */
     }
-    res.json({ ok: true, ytdlp, needsKey: Boolean(options.accessKey), qualities: QUALITIES });
+    const galleryDl = (await engine.galleryVersion().catch(() => null)) ?? "missing";
+    res.json({ ok: true, ytdlp, galleryDl, needsKey: Boolean(options.accessKey), qualities: QUALITIES });
   });
 
   // Access key check
@@ -92,7 +105,7 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
 
   app.post("/api/jobs", (req, res, next) => {
     try {
-      const job = engine.createJob(req.body?.url, req.body?.quality);
+      const job = engine.createJob(req.body?.url, req.body?.quality, req.body?.title, req.body?.items);
       res.status(201).json(publicJob(job));
     } catch (e) {
       next(e);
@@ -113,6 +126,23 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
     const file = job.files.find((f) => f.index === index);
     if (!path || !file) return res.status(404).json({ error: "File not found." });
     res.download(path, file.name);
+  });
+
+  // Every file of a job in one ZIP (built on the fly, no extra disk space).
+  app.get("/api/jobs/:id/zip", (req, res) => {
+    const job = engine.getJob(req.params.id);
+    if (!job || job.status !== "ready") return res.status(404).json({ error: "Files not ready or expired." });
+    const zip = new ZipFile();
+    for (const f of job.files) {
+      const path = engine.filePath(job, f.index);
+      // Photos and videos are already compressed, so store them as-is (much faster).
+      if (path) zip.addFile(path, f.name, { compress: false });
+    }
+    zip.end();
+    res.attachment(`${zipName(job.title)}.zip`);
+    res.type("application/zip");
+    zip.outputStream.on("error", () => res.destroy());
+    zip.outputStream.pipe(res);
   });
 
   app.delete("/api/jobs/:id", (req, res) => {
