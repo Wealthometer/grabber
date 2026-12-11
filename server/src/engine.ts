@@ -132,6 +132,8 @@ export class Engine {
   private running = 0;
   private cleanupTimer: NodeJS.Timeout;
   private extractorCache: string[] | null = null;
+  /** Short link -> real post URL, remembered from /api/info so downloads don't resolve it again. */
+  private resolvedUrls = new Map<string, { url: string; at: number }>();
   private gallery: Launcher | null = null;
   private galleryReady: Promise<void>;
   opts: Required<Omit<EngineOptions, "cookiesFile" | "maxFilesize" | "ffmpegPath">> &
@@ -297,18 +299,38 @@ export class Engine {
     };
   }
 
-  private async galleryInfo(url: string): Promise<{ ok: true; info: MediaInfo } | { ok: false; error: string }> {
-    const r = await this.runGallery([...this.galleryBaseArgs(), "-j", "--", url], 90_000);
-    let messages: any[] = [];
-    try {
-      messages = JSON.parse(r.stdout || "[]");
-    } catch {
-      /* treated as nothing found */
+  /**
+   * Runs gallery-dl -j, following "go to this other URL" answers (short links like pin.it) to the real post.
+   * Returns the final URL, so downloads (and --range item picks) run against the post itself.
+   */
+  private async galleryProbe(url: string): Promise<{ url: string; files: any[][]; stderr: string }> {
+    let current = url;
+    for (let hop = 0; hop < 3; hop++) {
+      const r = await this.runGallery([...this.galleryBaseArgs(), "-j", "--", current], 90_000);
+      let messages: any[] = [];
+      try {
+        messages = JSON.parse(r.stdout || "[]");
+      } catch {
+        /* treated as nothing found */
+      }
+      if (!Array.isArray(messages)) messages = [];
+      const files = messages.filter((m) => Array.isArray(m) && m[0] === 3 && typeof m[1] === "string");
+      // Message type 6 = "queue": gallery-dl hands this link over to another URL.
+      const queued = messages.filter((m) => Array.isArray(m) && m[0] === 6 && typeof m[1] === "string");
+      if (files.length || queued.length !== 1 || queued[0][1] === current) return { url: current, files, stderr: r.stderr };
+      current = queued[0][1];
     }
-    const files = Array.isArray(messages)
-      ? messages.filter((m) => Array.isArray(m) && m[0] === 3 && typeof m[1] === "string")
-      : [];
-    if (!files.length) return { ok: false, error: galleryError(r.stderr) };
+    return { url: current, files: [], stderr: "" };
+  }
+
+  private async galleryInfo(url: string): Promise<{ ok: true; info: MediaInfo } | { ok: false; error: string }> {
+    const probe = await this.galleryProbe(url);
+    const files = probe.files;
+    if (files.length) {
+      this.resolvedUrls.set(url, { url: probe.url, at: Date.now() });
+      if (this.resolvedUrls.size > 500) this.resolvedUrls.delete(this.resolvedUrls.keys().next().value!);
+    }
+    if (!files.length) return { ok: false, error: galleryError(probe.stderr) };
 
     const meta: any = files[0][2] ?? {};
     const isImage = (m: any[]) => IMAGE_EXT.test(String(m[2]?.extension ?? "")) || /\.(jpe?g|png|webp|gif)(\?|$)/i.test(m[1]);
@@ -567,18 +589,21 @@ export class Engine {
   }
 
   /** Downloads every photo/video in the post with gallery-dl. */
-  private galleryStep(job: Job, dir: string): Promise<StepResult> {
+  private async galleryStep(job: Job, dir: string): Promise<StepResult> {
+    job.status = "downloading";
+    job.progress = null;
+    job.stage = job.items ? `Getting ${job.items.length} selected file${job.items.length > 1 ? "s" : ""}` : "Getting photos";
+    // Short links (pin.it, etc.) only point at the post; --range must apply to the post itself.
+    const target = await this.resolveGalleryUrl(job.url);
+    if (this.wasCancelled(job)) return { ok: false, error: "Cancelled" };
     const args = [
       ...this.galleryBaseArgs(job.items),
       "-D", dir,
       "--no-mtime",
       "--no-part",
-      "--", job.url,
+      "--", target,
     ];
     let count = 0;
-    job.status = "downloading";
-    job.progress = null;
-    job.stage = job.items ? `Getting ${job.items.length} selected file${job.items.length > 1 ? "s" : ""}` : "Getting photos";
     return this.stream(job, this.gallery!, args, (line) => {
       // gallery-dl prints the path of each saved file ("# path" when skipped).
       if (line && !line.startsWith("[")) {
@@ -619,6 +644,15 @@ export class Engine {
       if (listFiles(dir).length) return { ok: true }; // keep what did download
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  /** Follows gallery-dl redirects ("queue" answers) to the real post URL. Cached briefly from /api/info. */
+  private async resolveGalleryUrl(url: string): Promise<string> {
+    const cached = this.resolvedUrls.get(url);
+    if (cached && Date.now() - cached.at < 30 * 60_000) return cached.url;
+    // Not looked up via /api/info first (e.g. "Try downloading anyway"): check now.
+    const probe = await this.galleryProbe(url);
+    return probe.url;
   }
 
   /** Runs a downloader for a job, feeding stdout lines to onLine. Handles timeout and cancel. */
