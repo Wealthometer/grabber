@@ -45,7 +45,7 @@ Open http://localhost:3000, paste a link, and download. The server serves the we
   `cloudflared tunnel --url http://localhost:3000`
   It prints an `https://something.trycloudflare.com` address. Open that on your phone and choose **Add to Home screen / Install app**. The address changes each time you run the command. A free Cloudflare account gives you a permanent one.
 
-> When the server can be reached from the internet, set a password: start it with `ACCESS_KEY=pick-a-long-secret npm start` (on Windows PowerShell: `$env:ACCESS_KEY="pick-a-long-secret"; npm start`) and type the same key in the apps' Settings.
+> When the server is internet-facing, set `ACCESS_KEY` for trusted clients. Visitors without a key can still use the public API, with per-IP limits on link lookups and download jobs. A valid key bypasses those limits (but not the server-wide concurrency, size, or timeout limits).
 
 ### How photos work
 
@@ -122,8 +122,8 @@ npx expo run:android --variant release
 
 1. Push this whole folder to a GitHub repo.
 2. On [render.com](https://render.com): **New → Blueprint** → pick the repo. It reads `render.yaml` and builds `server/Dockerfile`.
-3. In the service's **Environment** tab, copy the generated `ACCESS_KEY`.
-4. Your app is now live at `https://grabber-xxxx.onrender.com`, with the website included. Put that address and the key in the Android app's Settings.
+3. In the service's **Environment** tab, copy the generated `ACCESS_KEY` for trusted clients.
+4. Your app is now live at `https://grabber-xxxx.onrender.com`, with the website included. Android users can enter the server address and optionally the key in Settings; the key bypasses public per-IP limits.
 
 Know the free plan limits:
 - It **sleeps after ~15 minutes** with no visits. The first request then takes ~1 minute to wake it up.
@@ -136,7 +136,7 @@ Know the free plan limits:
 2. Set **Root Directory** to `web`. Vercel detects Vite automatically.
 3. Add an environment variable: `VITE_API_URL` = your Render URL (e.g. `https://grabber-xxxx.onrender.com`).
 4. Deploy. On Render, set `CORS_ORIGINS` to your Vercel URL (e.g. `https://grabber.vercel.app`) so only your site may call the server.
-5. On the website, open Settings and enter the access key once.
+5. Visitors can use the website without entering anything. In Settings, a valid access key bypasses the public per-IP limits.
 
 ---
 
@@ -157,7 +157,7 @@ Private accounts, some Instagram/Facebook/LinkedIn posts and age-restricted vide
 | Variable | Default | What it does |
 |---|---|---|
 | `PORT` | `3000` | Port to listen on |
-| `ACCESS_KEY` | *(none)* | Password the apps must send. Set it whenever the server is on the internet |
+| `ACCESS_KEY` | *(none)* | Optional key for trusted clients; valid keys bypass public per-IP limits |
 | `CORS_ORIGINS` | *(all)* | Comma-separated sites allowed to call the API, e.g. your Vercel URL |
 | `COOKIES_FILE` | *(none)* | Path to a cookies.txt for logged-in-only posts |
 | `MAX_CONCURRENT` | `2` | Downloads at the same time |
@@ -190,7 +190,7 @@ Download things for your own offline use. Re-uploading other people's videos can
 
 ## 8. API (for your own experiments)
 
-All endpoints are under `/api` and need the `X-Access-Key` header (or `?key=`) when `ACCESS_KEY` is set.
+All endpoints are under `/api`. `/api/health` is public. Calls without a valid `X-Access-Key` header (or `?key=`) are allowed but limited to 30 link lookups and 5 new download jobs per IP per hour. A valid key bypasses those limits. Limits are held in memory and reset when the server restarts; `/api/update` still requires the key when one is configured.
 
 | Method & path | Body | Returns |
 |---|---|---|

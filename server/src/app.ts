@@ -1,4 +1,4 @@
-import express, { type NextFunction, type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import cors from "cors";
 import { ZipFile } from "yazl";
 import { existsSync } from "node:fs";
@@ -6,12 +6,44 @@ import { join, resolve } from "node:path";
 import { Engine, UserError, QUALITIES, type Job } from "./engine.js";
 
 export interface AppOptions {
-  /** If set, every API call (except /api/health) must send this key. */
+  /** Valid keys bypass anonymous API rate limits. */
   accessKey?: string | null;
   /** Folder with the built web app to serve (optional). */
   staticDir?: string | null;
   /** Comma separated list of allowed origins for CORS. Empty = allow all. */
   corsOrigins?: string | null;
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+
+function createIpRateLimiter(limit: number, windowMs: number, message: string): RequestHandler {
+  const requests = new Map<string, number[]>();
+  let requestCount = 0;
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const recent = (requests.get(ip) ?? []).filter((at) => now - at < windowMs);
+
+    if (recent.length >= limit) {
+      const retryAfter = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      return res.status(429).json({ error: message });
+    }
+
+    recent.push(now);
+    requests.set(ip, recent);
+
+    if (++requestCount % 256 === 0) {
+      for (const [address, timestamps] of requests) {
+        const active = timestamps.filter((at) => now - at < windowMs);
+        if (active.length) requests.set(address, active);
+        else requests.delete(address);
+      }
+    }
+
+    next();
+  };
 }
 
 /** Shape sent to clients (never leaks server paths). */
@@ -70,13 +102,36 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
     res.json({ ok: true, ytdlp, galleryDl, needsKey: Boolean(options.accessKey), qualities: QUALITIES });
   });
 
-  // Access key check
-  app.use("/api", (req, res, next) => {
-    if (!options.accessKey) return next();
+  const hasValidAccessKey = (req: Request) => {
+    if (!options.accessKey) return false;
     const given = req.get("x-access-key") ?? (typeof req.query.key === "string" ? req.query.key : "");
-    if (given === options.accessKey) return next();
-    res.status(401).json({ error: "Wrong or missing access key." });
+    return given === options.accessKey;
+  };
+
+  // Invalid supplied keys are rejected; callers without a key may use the public, rate-limited API.
+  app.use("/api", (req, res, next) => {
+    const given = req.get("x-access-key") ?? (typeof req.query.key === "string" ? req.query.key : "");
+    if (options.accessKey && given && given !== options.accessKey) {
+      return res.status(401).json({ error: "Wrong access key." });
+    }
+    if (options.accessKey && req.path === "/update" && given !== options.accessKey) {
+      return res.status(401).json({ error: "An access key is required to update downloaders." });
+    }
+    next();
   });
+
+  const publicInfoLimit = createIpRateLimiter(
+    30,
+    HOUR_MS,
+    "Public link lookup limit reached (30 per IP per hour). Email wealthhajoh87@gmail.com for an access key.",
+  );
+  const publicJobLimit = createIpRateLimiter(
+    5,
+    HOUR_MS,
+    "Public download limit reached (5 jobs per IP per hour). Email wealthhajoh87@gmail.com for an access key.",
+  );
+  const limitAnonymous = (limiter: RequestHandler): RequestHandler => (req, res, next) =>
+    hasValidAccessKey(req) ? next() : limiter(req, res, next);
 
   app.get("/api/sites", async (_req, res, next) => {
     try {
@@ -95,22 +150,30 @@ export function createApp(engine: Engine, options: AppOptions = {}) {
     }
   });
 
-  app.post("/api/info",async (req, res, next) => {
-    try {
-      res.json(await engine.info(req.body?.url));
-    } catch (e) {
-      next(e);
-    }
-  });
+  app.post(
+    "/api/info",
+    limitAnonymous(publicInfoLimit),
+    async (req, res, next) => {
+      try {
+        res.json(await engine.info(req.body?.url));
+      } catch (e) {
+        next(e);
+      }
+    },
+  );
 
-  app.post("/api/jobs", (req, res, next) => {
-    try {
-      const job = engine.createJob(req.body?.url, req.body?.quality, req.body?.title, req.body?.items);
-      res.status(201).json(publicJob(job));
-    } catch (e) {
-      next(e);
-    }
-  });
+  app.post(
+    "/api/jobs",
+    limitAnonymous(publicJobLimit),
+    (req, res, next) => {
+      try {
+        const job = engine.createJob(req.body?.url, req.body?.quality, req.body?.title, req.body?.items);
+        res.status(201).json(publicJob(job));
+      } catch (e) {
+        next(e);
+      }
+    },
+  );
 
   app.get("/api/jobs/:id", (req, res) => {
     const job = engine.getJob(req.params.id);

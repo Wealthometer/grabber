@@ -9,6 +9,7 @@
     "setup": "node scripts/get-yt-dlp.mjs && node scripts/get-gallery-dl.mjs",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
+    "test": "node --import tsx --test test/*.test.ts",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit"
   },
