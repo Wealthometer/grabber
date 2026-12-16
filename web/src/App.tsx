@@ -832,10 +832,14 @@ function Settings(props: { cfg: ServerConfig; api: Api; onSave(c: ServerConfig):
               <input
                 value={accessKey}
                 onChange={(e) => setAccessKey(e.target.value)}
-                placeholder="Only if your server has one"
+                placeholder="Optional; bypasses public usage limits"
                 type="password"
               />
             </label>
+            <p className="tool-note">
+              Public use is limited by IP.{" "}
+              <a href="mailto:wealthhajoh87@gmail.com">Email for an access key</a> to bypass those limits.
+            </p>
           </>
         )}
         {desktop && <p className="tool-note">The desktop app runs its own downloader on this computer. No server needed.</p>}
